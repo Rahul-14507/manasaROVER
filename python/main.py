@@ -345,17 +345,10 @@ def navigation_worker():
             time.sleep(0.08)
             continue
 
-        bearing = float(s["tag_bearing"])
+        # --- TEST LOGIC: drive straight to tag until distance <= 30 cm (no turns) ---
         distance = float(s["tag_distance"])
-        if abs(bearing) > AIM_TOLERANCE_DEG:
-            direction = "R" if bearing > 0 else "L"
-            if not do_turn(direction, min(abs(bearing), MAX_TURN_STEP_DEG)):
-                send("x")
-                time.sleep(0.2)
-            continue
-
-        remaining = distance - STOP_DISTANCE_CM
-        if remaining <= 5.0:
+        remaining = distance - 30.0
+        if remaining <= 0.0:
             send("x")
             print(f"NAV: arrived; estimated distance {distance:.1f} cm", flush=True)
             time.sleep(0.5)
@@ -374,6 +367,37 @@ def navigation_worker():
             send("x")
             print(f"NAV: drive stopped ({result}); waiting for fresh target/telemetry", flush=True)
             time.sleep(0.5)
+
+        # --- ORIGINAL NAVIGATION LOGIC (commented out for testing) ---
+        # bearing = float(s["tag_bearing"])
+        # distance = float(s["tag_distance"])
+        # if abs(bearing) > AIM_TOLERANCE_DEG:
+        #     direction = "R" if bearing > 0 else "L"
+        #     if not do_turn(direction, min(abs(bearing), MAX_TURN_STEP_DEG)):
+        #         send("x")
+        #         time.sleep(0.2)
+        #     continue
+        #
+        # remaining = distance - STOP_DISTANCE_CM
+        # if remaining <= 5.0:
+        #     send("x")
+        #     print(f"NAV: arrived; estimated distance {distance:.1f} cm", flush=True)
+        #     time.sleep(0.5)
+        #     continue
+        #
+        # result = do_drive(min(remaining, MAX_DRIVE_STEP_CM))
+        # if result == "BLOCKED":
+        #     print("NAV: obstacle detected; waiting with motors stopped", flush=True)
+        #     send("x")
+        #     time.sleep(0.5)
+        # elif result == "REACHED":
+        #     time.sleep(0.15)
+        # elif result == "CANCELLED":
+        #     time.sleep(0.15)
+        # else:
+        #     send("x")
+        #     print(f"NAV: drive stopped ({result}); waiting for fresh target/telemetry", flush=True)
+        #     time.sleep(0.5)
 
 
 def monitor_worker():
