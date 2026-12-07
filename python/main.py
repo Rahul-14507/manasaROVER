@@ -28,10 +28,18 @@ FRAME_W, FRAME_H = 640, 480
 CAMERA_HFOV_DEG = 65.0
 TAG_SIZE_CM = 15.0
 TARGET_TAG_ID = 0
-STOP_DISTANCE_CM = 40.0
+STOP_DISTANCE_CM = 30.0
 AIM_TOLERANCE_DEG = 3.0
 MAX_DRIVE_STEP_CM = 60.0
-MAX_TURN_STEP_DEG = 12.0       # small turns: reacquire the tag between steps
+MAX_TURN_STEP_DEG = 12.0
+MAX_HARD_TURN_DEG = 45.0
+SHARP_TURN_DEG = 25.0
+BASE_DRIVE_PWM = 155
+MIN_DRIVE_PWM = 125
+STEER_KP = 3.2
+MAX_STEER_PWM = 95
+OBSTACLE_STOP_CM = 35.0
+OBSTACLE_TURN_DEG = 30.0
 TAG_LOST_STOP_S = 1.0
 CAMERA_PORT = 8080
 STATUS_PRINT_INTERVAL_S = 2.0
@@ -307,11 +315,11 @@ def wait_for_result(prefixes, timeout_s, abort_if_tag_lost=False):
     return None
 
 
-def do_turn(direction, degrees):
-    degrees = max(1.0, min(float(degrees), MAX_TURN_STEP_DEG))
+def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True):
+    degrees = max(1.0, min(float(degrees), max_deg))
     clear_command_events()
     send(f"t{direction}{degrees:.1f}")
-    line = wait_for_result(("tDONE", "tERROR"), 10.0, abort_if_tag_lost=True)
+    line = wait_for_result(("tDONE", "tERROR"), 10.0, abort_if_tag_lost=abort_if_tag_lost)
     if line is None:
         print("NAV: turn aborted or timed out", flush=True)
         return False
@@ -337,6 +345,8 @@ def navigation_worker():
     while not camera_stop.is_set():
         s = snapshot()
         now = time.monotonic()
+
+        # Never move or turn when target tag is not visible
         tag_fresh = s["tag_time"] and (now - s["tag_time"] < 0.45)
         if not tag_fresh:
             if now - last_stop_sent > 0.5:
@@ -345,59 +355,49 @@ def navigation_worker():
             time.sleep(0.08)
             continue
 
-        # --- TEST LOGIC: drive straight to tag until distance <= 30 cm (no turns) ---
+        bearing = float(s["tag_bearing"])
         distance = float(s["tag_distance"])
-        remaining = distance - 30.0
-        if remaining <= 0.0:
+
+        if distance <= STOP_DISTANCE_CM:
             send("x")
             print(f"NAV: arrived; estimated distance {distance:.1f} cm", flush=True)
             time.sleep(0.5)
             continue
 
-        result = do_drive(min(remaining, MAX_DRIVE_STEP_CM))
-        if result == "BLOCKED":
-            print("NAV: obstacle detected; waiting with motors stopped", flush=True)
+        # Check for close front obstacle while tracking the tag
+        telemetry_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
+        center_cm = s["center_cm"]
+        if telemetry_fresh and center_cm is not None and center_cm <= OBSTACLE_STOP_CM:
             send("x")
-            time.sleep(0.5)
-        elif result == "REACHED":
+            left_cm = s["left_cm"] if s["left_cm"] is not None else 0
+            right_cm = s["right_cm"] if s["right_cm"] is not None else 0
+            avoid_dir = "L" if left_cm >= right_cm else "R"
+            print(
+                f"NAV: obstacle at {center_cm} cm (L={left_cm}, R={right_cm}); "
+                f"hard turn {avoid_dir} {OBSTACLE_TURN_DEG:.0f} deg",
+                flush=True,
+            )
+            do_turn(avoid_dir, OBSTACLE_TURN_DEG, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=False)
             time.sleep(0.15)
-        elif result == "CANCELLED":
-            time.sleep(0.15)
-        else:
-            send("x")
-            print(f"NAV: drive stopped ({result}); waiting for fresh target/telemetry", flush=True)
-            time.sleep(0.5)
+            continue
 
-        # --- ORIGINAL NAVIGATION LOGIC (commented out for testing) ---
-        # bearing = float(s["tag_bearing"])
-        # distance = float(s["tag_distance"])
-        # if abs(bearing) > AIM_TOLERANCE_DEG:
-        #     direction = "R" if bearing > 0 else "L"
-        #     if not do_turn(direction, min(abs(bearing), MAX_TURN_STEP_DEG)):
-        #         send("x")
-        #         time.sleep(0.2)
-        #     continue
-        #
-        # remaining = distance - STOP_DISTANCE_CM
-        # if remaining <= 5.0:
-        #     send("x")
-        #     print(f"NAV: arrived; estimated distance {distance:.1f} cm", flush=True)
-        #     time.sleep(0.5)
-        #     continue
-        #
-        # result = do_drive(min(remaining, MAX_DRIVE_STEP_CM))
-        # if result == "BLOCKED":
-        #     print("NAV: obstacle detected; waiting with motors stopped", flush=True)
-        #     send("x")
-        #     time.sleep(0.5)
-        # elif result == "REACHED":
-        #     time.sleep(0.15)
-        # elif result == "CANCELLED":
-        #     time.sleep(0.15)
-        # else:
-        #     send("x")
-        #     print(f"NAV: drive stopped ({result}); waiting for fresh target/telemetry", flush=True)
-        #     time.sleep(0.5)
+        # Urgent/sharp bearing error: stop and make a hard pivot turn
+        if abs(bearing) >= SHARP_TURN_DEG:
+            send("x")
+            direction = "R" if bearing > 0 else "L"
+            print(f"NAV: sharp bearing {bearing:+.1f} deg; hard turn {direction}", flush=True)
+            if not do_turn(direction, abs(bearing), max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True):
+                send("x")
+                time.sleep(0.2)
+            continue
+
+        # Dynamic speed-differential steering while moving toward the tag
+        base_pwm = BASE_DRIVE_PWM if distance > 70.0 else MIN_DRIVE_PWM
+        steer = max(-MAX_STEER_PWM, min(MAX_STEER_PWM, int(round(STEER_KP * bearing))))
+        left_pwm = max(0, min(220, base_pwm + steer))
+        right_pwm = max(0, min(220, base_pwm - steer))
+        send(f"c{left_pwm},{right_pwm}")
+        time.sleep(0.08)
 
 
 def monitor_worker():

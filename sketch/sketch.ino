@@ -34,9 +34,16 @@ static const uint8_t ENCODER_RIGHT_PIN = A3;
 
 static const uint8_t LOCK_SERVO_PIN = A4;
 
+// Motor driver supply relay (optocoupler channel 1)
+static const uint8_t MOTOR_RELAY_PIN = A0;
+
 // -------------------- CONFIGURATION --------------------
 
 static const uint32_t DEFAULT_COMMAND_TIMEOUT_MS = 700;
+
+static const bool MOTOR_RELAY_ACTIVE_LOW = true;
+static const uint32_t MOTOR_RELAY_POWERUP_MS = 20;
+static const uint32_t MOTOR_RELAY_OFF_DELAY_MS = 5000UL;
 
 static const uint32_t ECHO_TIMEOUT_US = 10000UL;
 static const uint32_t SONAR_STEP_MS = 30;
@@ -84,10 +91,10 @@ static const uint32_t DRIVE_IMU_STALE_MS = 300;
 
 static const int8_t LEFT_TURN_YAW_SIGN = -1;
 
-// Reduced turn speed
+// Hard-turn PWMs tuned for heavier rover chassis
 static const int TURN_PWM_FAST = 255;
-static const int TURN_PWM_MEDIUM = 205;
-static const int TURN_PWM_SLOW = 165;
+static const int TURN_PWM_MEDIUM = 255;
+static const int TURN_PWM_SLOW = 235;
 
 static const float TURN_MEDIUM_REMAINING_DEG = 50.0f;
 static const float TURN_SLOW_REMAINING_DEG = 25.0f;
@@ -101,9 +108,9 @@ static const uint32_t TURN_SETTLE_MS = 350;
 
 static const float TURN_TOLERANCE_DEG = 1.5f;
 static const uint8_t TURN_MAX_NUDGES = 4;
-static const int TURN_PWM_NUDGE = 200;
+static const int TURN_PWM_NUDGE = 255;
 static const float TURN_NUDGE_LEAD_S = 0.10f;
-static const uint32_t TURN_NUDGE_MAX_MS = 250;
+static const uint32_t TURN_NUDGE_MAX_MS = 350;
 
 static const uint32_t TURN_TIMEOUT_MS = 6000;
 static const uint32_t TURN_IMU_STALE_MS = 150;
@@ -178,6 +185,9 @@ int requestedLeft = 0;
 int requestedRight = 0;
 int appliedLeft = 0;
 int appliedRight = 0;
+
+bool motorPowerOn = false;
+uint32_t lastMotorActiveMs = 0;
 
 int centerDistanceCm = CLEAR_DISTANCE_CM;
 int leftDistanceCm = CLEAR_DISTANCE_CM;
@@ -304,6 +314,33 @@ void reportEncoderTicks() {
 // MOTOR CONTROL
 // ============================================================
 
+void setMotorRelay(bool on) {
+  bool pinLevel = MOTOR_RELAY_ACTIVE_LOW ? !on : on;
+  digitalWrite(MOTOR_RELAY_PIN, pinLevel ? HIGH : LOW);
+  motorPowerOn = on;
+}
+
+void ensureMotorPowerOn() {
+  lastMotorActiveMs = millis();
+  if (!motorPowerOn) {
+    setMotorRelay(true);
+    delay(MOTOR_RELAY_POWERUP_MS);
+  }
+}
+
+void updateMotorRelay() {
+  if (!motorPowerOn) return;
+
+  if (appliedLeft != 0 || appliedRight != 0 || turnActive || driveActive) {
+    lastMotorActiveMs = millis();
+    return;
+  }
+
+  if (millis() - lastMotorActiveMs >= MOTOR_RELAY_OFF_DELAY_MS) {
+    setMotorRelay(false);
+  }
+}
+
 void stopMotors() {
   analogWrite(ENA, 0);
   analogWrite(ENB, 0);
@@ -368,6 +405,10 @@ void applyMotorCommands(int left, int right) {
   left = constrain(left, -MAX_PWM, MAX_PWM);
   right = constrain(right, -MAX_PWM, MAX_PWM);
 
+  if (left != 0 || right != 0) {
+    ensureMotorPowerOn();
+  }
+
   setOneSide(left, IN1, IN2, ENA);
   setOneSide(right, IN3, IN4, ENB);
 
@@ -377,6 +418,10 @@ void applyMotorCommands(int left, int right) {
 
 void applyTurnPivot(int physicalDirection, int pwm) {
   pwm = constrain(pwm, 0, MAX_PWM);
+
+  if (pwm > 0) {
+    ensureMotorPowerOn();
+  }
 
   if (physicalDirection > 0) {
     setOneSide(-pwm, IN1, IN2, ENA);
@@ -1120,6 +1165,11 @@ void updateTurnController() {
     pwm = TURN_PWM_MEDIUM;
   }
 
+  // Break static friction on heavy chassis if not yet rotating
+  if (fabsf(rateDps) < 10.0f) {
+    pwm = TURN_PWM_FAST;
+  }
+
   applyTurnPivot(turnDirection, pwm);
 }
 
@@ -1482,6 +1532,10 @@ void setup() {
   pinMode(ENA, OUTPUT);
   pinMode(ENB, OUTPUT);
 
+  // Pre-set relay OFF before OUTPUT to avoid a boot glitch on active-low modules
+  setMotorRelay(false);
+  pinMode(MOTOR_RELAY_PIN, OUTPUT);
+
   pinMode(ENCODER_LEFT_PIN, INPUT);
   pinMode(ENCODER_RIGHT_PIN, INPUT);
 
@@ -1535,6 +1589,7 @@ void loop() {
   updateTurnController();
   updateDrive();
   updateCommandWatchdog();
+  updateMotorRelay();
   updateLock();
 
   reportTelemetry();
