@@ -85,14 +85,14 @@ static const uint32_t DRIVE_IMU_STALE_MS = 300;
 static const int8_t LEFT_TURN_YAW_SIGN = -1;
 
 // Reduced turn speed
-static const int TURN_PWM_FAST = 190;
-static const int TURN_PWM_MEDIUM = 160;
-static const int TURN_PWM_SLOW = 135;
+static const int TURN_PWM_FAST = 255;
+static const int TURN_PWM_MEDIUM = 205;
+static const int TURN_PWM_SLOW = 165;
 
 static const float TURN_MEDIUM_REMAINING_DEG = 50.0f;
 static const float TURN_SLOW_REMAINING_DEG = 25.0f;
 
-static const float TURN_BRAKE_LEAD_S = 0.25f;
+static const float TURN_BRAKE_LEAD_S = 0.15f;
 static const float TURN_MIN_BRAKE_DEG = 1.0f;
 
 static const int TURN_PWM_BRAKE = 255;
@@ -101,11 +101,11 @@ static const uint32_t TURN_SETTLE_MS = 350;
 
 static const float TURN_TOLERANCE_DEG = 1.5f;
 static const uint8_t TURN_MAX_NUDGES = 4;
-static const int TURN_PWM_NUDGE = 125;
-static const float TURN_NUDGE_LEAD_S = 0.14f;
-static const uint32_t TURN_NUDGE_MAX_MS = 180;
+static const int TURN_PWM_NUDGE = 200;
+static const float TURN_NUDGE_LEAD_S = 0.10f;
+static const uint32_t TURN_NUDGE_MAX_MS = 250;
 
-static const uint32_t TURN_TIMEOUT_MS = 8000;
+static const uint32_t TURN_TIMEOUT_MS = 6000;
 static const uint32_t TURN_IMU_STALE_MS = 150;
 
 // -------------------- MPU6500 REGISTERS --------------------
