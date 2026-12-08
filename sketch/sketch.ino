@@ -317,6 +317,9 @@ void reportEncoderTicks() {
 void setMotorRelay(bool on) {
   bool pinLevel = MOTOR_RELAY_ACTIVE_LOW ? !on : on;
   digitalWrite(MOTOR_RELAY_PIN, pinLevel ? HIGH : LOW);
+  if (motorPowerOn != on) {
+    Host.println(on ? "iRELAY,ON" : "iRELAY,OFF");
+  }
   motorPowerOn = on;
 }
 
@@ -1532,9 +1535,8 @@ void setup() {
   pinMode(ENA, OUTPUT);
   pinMode(ENB, OUTPUT);
 
-  // Pre-set relay OFF before OUTPUT to avoid a boot glitch on active-low modules
-  setMotorRelay(false);
   pinMode(MOTOR_RELAY_PIN, OUTPUT);
+  setMotorRelay(false);
 
   pinMode(ENCODER_LEFT_PIN, INPUT);
   pinMode(ENCODER_RIGHT_PIN, INPUT);
