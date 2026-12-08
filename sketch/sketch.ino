@@ -851,6 +851,46 @@ void startDrive(float cm) {
   Host.println(cm, 1);
 }
 
+void guideDrive(float cm, float targetYaw) {
+  if (!imuReady) {
+    Host.println("dERROR,IMU_NOT_READY");
+    return;
+  }
+
+  if (turnActive) {
+    Host.println("dERROR,TURN_ACTIVE");
+    return;
+  }
+
+  if (cm < 1.0f || cm > 5000.0f) {
+    Host.println("dERROR,DISTANCE_RANGE_1_TO_5000");
+    return;
+  }
+
+  if (!driveActive) {
+    noInterrupts();
+    driveL0 = leftTotal;
+    driveR0 = rightTotal;
+    interrupts();
+
+    driveTargetCm = cm;
+    driveHoldYaw = wrapAngle180(targetYaw);
+    driveStartedMs = millis();
+
+    requestedLeft = 0;
+    requestedRight = 0;
+
+    driveActive = true;
+
+    Host.print("dSTART,");
+    Host.println(cm, 1);
+  }
+  else {
+    driveTargetCm = driveDistanceCm() + cm;
+    driveHoldYaw = wrapAngle180(targetYaw);
+  }
+}
+
 void updateDrive() {
   if (!driveActive || turnActive) return;
 
@@ -1242,6 +1282,37 @@ bool parsePair(const char *text, int &a, int &b) {
   return true;
 }
 
+bool parseFloatPair(const char *text, float &a, float &b) {
+  char *comma = strchr(text, ',');
+
+  if (!comma) return false;
+
+  char first[20];
+
+  size_t n = (size_t)(comma - text);
+
+  if (n == 0 || n >= sizeof(first)) return false;
+
+  memcpy(first, text, n);
+  first[n] = '\0';
+
+  char *end1 = nullptr;
+  char *end2 = nullptr;
+
+  float x = strtof(first, &end1);
+  float y = strtof(comma + 1, &end2);
+
+  if (end1 == first || *end1 != '\0' ||
+      end2 == comma + 1 || *end2 != '\0') {
+    return false;
+  }
+
+  a = x;
+  b = y;
+
+  return true;
+}
+
 void handleCommand(char *cmd) {
   if (!cmd || cmd[0] == '\0') return;
 
@@ -1350,6 +1421,17 @@ void handleCommand(char *cmd) {
         }
         else {
           Host.println("dERROR,USE_dH2.5");
+        }
+      }
+      else if (cmd[1] == 'G' || cmd[1] == 'g') {
+        float cm = 0.0f;
+        float targetYaw = 0.0f;
+
+        if (parseFloatPair(cmd + 2, cm, targetYaw)) {
+          guideDrive(cm, targetYaw);
+        }
+        else {
+          Host.println("dERROR,USE_dG50.0,12.5");
         }
       }
       else {
