@@ -70,18 +70,19 @@ static const uint32_t LOCK_MOVE_MS = 700;
 
 // -------------------- DRIVE CONFIGURATION --------------------
 
-static const float HEADING_KP = 4.0f;
+static const float HEADING_KP = 5.0f;
 static const float HEADING_KD = 0.4f;
 
-// Reduced drive speed
-static const int DRIVE_PWM_MAX = 150;
-static const int DRIVE_PWM_MIN = 115;
+// Calmer approach speed with launch boost to break static friction from halt
+static const int DRIVE_PWM_MAX = 135;
+static const int DRIVE_PWM_MIN = 110;
+static const int DRIVE_LAUNCH_PWM = 185;
+static const float DRIVE_LAUNCH_CM = 3.0f;
 
-static const float DRIVE_RAMP_UP_CM = 10.0f;
-static const float DRIVE_RAMP_DOWN_CM = 20.0f;
+static const float DRIVE_RAMP_DOWN_CM = 25.0f;
 
 // Stop autonomous drive when remaining distance reaches this value.
-static const float DRIVE_STOP_LEAD_CM = 8.0f;
+static const float DRIVE_STOP_LEAD_CM = 10.0f;
 
 static const uint32_t DRIVE_STALL_CHECK_MS = 1500;
 static const float DRIVE_STALL_MIN_CM = 2.0f;
@@ -95,7 +96,7 @@ static const int8_t LEFT_TURN_YAW_SIGN = +1;
 // Hard-turn PWMs tuned for heavier rover chassis
 static const int TURN_PWM_FAST = 255;
 static const int TURN_PWM_MEDIUM = 255;
-static const int TURN_PWM_SLOW = 235;
+static const int TURN_PWM_SLOW = 255;
 
 static const float TURN_MEDIUM_REMAINING_DEG = 50.0f;
 static const float TURN_SLOW_REMAINING_DEG = 25.0f;
@@ -931,20 +932,17 @@ void updateDrive() {
 
   int base = DRIVE_PWM_MAX;
 
-  if (dist < DRIVE_RAMP_UP_CM) {
-    int up = DRIVE_PWM_MIN +
-      (int)((DRIVE_PWM_MAX - DRIVE_PWM_MIN) *
-      (dist / DRIVE_RAMP_UP_CM));
-
-    if (up < base) base = up;
-  }
-
   if (remaining < DRIVE_RAMP_DOWN_CM) {
     int down = DRIVE_PWM_MIN +
       (int)((DRIVE_PWM_MAX - DRIVE_PWM_MIN) *
       (remaining / DRIVE_RAMP_DOWN_CM));
 
     if (down < base) base = down;
+  }
+
+  // Kickstart from standstill so heavy chassis doesn't hum/stall before rolling
+  if (dist < DRIVE_LAUNCH_CM && base < DRIVE_LAUNCH_PWM) {
+    base = DRIVE_LAUNCH_PWM;
   }
 
   float err = wrapAngle180(yawAngle - driveHoldYaw);

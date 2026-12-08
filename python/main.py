@@ -28,21 +28,22 @@ FRAME_W, FRAME_H = 640, 480
 CAMERA_HFOV_DEG = 65.0
 TAG_SIZE_CM = 15.0
 TARGET_TAG_ID = 0
-STOP_DISTANCE_CM = 30.0
+STOP_DISTANCE_CM = 45.0
 AIM_TOLERANCE_DEG = 3.0
 MAX_DRIVE_STEP_CM = 60.0
 MAX_TURN_STEP_DEG = 12.0
 MAX_HARD_TURN_DEG = 45.0
-SHARP_TURN_DEG = 25.0
-BASE_DRIVE_PWM = 155
-MIN_DRIVE_PWM = 125
-STEER_KP = 3.2
+SHARP_TURN_DEG = 38.0
+BASE_DRIVE_PWM = 140
+MIN_DRIVE_PWM = 115
+STEER_KP = 3.5
 MAX_STEER_PWM = 95
 OBSTACLE_STOP_CM = 35.0
 OBSTACLE_TURN_DEG = 30.0
 TAG_LOST_STOP_S = 1.0
 TAG_FRESH_S = 0.45
 TAG_COAST_S = 1.8
+TAG_CLOSE_COAST_S = 0.6
 CAMERA_PORT = 8080
 STATUS_PRINT_INTERVAL_S = 2.0
 CONSOLE_DIAGNOSTICS = False
@@ -645,7 +646,12 @@ def navigation_worker():
 
         tag_age = (now - s["tag_time"]) if s["tag_time"] else 999.0
         tag_fresh = tag_age < TAG_FRESH_S
-        tag_coasting = (not tag_fresh) and was_tracking and (tag_age < TAG_COAST_S)
+        coast_limit = (
+            TAG_CLOSE_COAST_S
+            if (locked_distance is not None and locked_distance < 70.0)
+            else TAG_COAST_S
+        )
+        tag_coasting = (not tag_fresh) and was_tracking and (tag_age < coast_limit)
 
         if not tag_fresh and not tag_coasting:
             was_tracking = False
@@ -691,9 +697,12 @@ def navigation_worker():
             avoid_dir = "L" if left_cm >= right_cm else "R"
             print(
                 f"NAV: obstacle at {center_cm} cm (L={left_cm}, R={right_cm}); "
-                f"hard turn {avoid_dir} {OBSTACLE_TURN_DEG:.0f} deg",
+                f"backing up slightly & hard turn {avoid_dir} {OBSTACLE_TURN_DEG:.0f} deg",
                 flush=True,
             )
+            send("c-185,-185")
+            time.sleep(0.25)
+            send("x")
             do_turn(avoid_dir, OBSTACLE_TURN_DEG, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=False)
             time.sleep(0.15)
             continue
@@ -718,7 +727,7 @@ def navigation_worker():
                 distance,
             )
             if tag_fresh or s["motion_state"] != 2:
-                rem_cm = max(14.0, min(MAX_DRIVE_STEP_CM, (distance - STOP_DISTANCE_CM) + 8.0))
+                rem_cm = max(10.5, min(MAX_DRIVE_STEP_CM, (distance - STOP_DISTANCE_CM) + 10.0))
                 send(f"dG{rem_cm:.1f},{locked_target_yaw:.2f}")
             time.sleep(0.10)
             continue
