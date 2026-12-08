@@ -23,7 +23,7 @@ import cv2
 from arduino.app_utils import App, Bridge
 
 # ------------------------- CONFIG -------------------------
-CAMERA_INDEX = "/dev/video2"
+CAMERA_INDEX = "/dev/video0"
 FRAME_W, FRAME_H = 640, 480
 CAMERA_HFOV_DEG = 65.0
 TAG_SIZE_CM = 15.0
@@ -49,6 +49,7 @@ CONSOLE_DIAGNOSTICS = False
 
 # ------------------------- SHARED STATE -------------------------
 state_lock = threading.RLock()
+bridge_lock = threading.Lock()
 command_events = queue.Queue()
 state = {
     "mcu_seen": False,
@@ -115,6 +116,8 @@ def on_evt(line: str):
                     state["imu_ready"] = (parts[7].strip() == "1")
                 elif abs(state["yaw_deg"]) > 0.001:
                     state["imu_ready"] = True
+                if len(parts) >= 9:
+                    state["relay_on"] = (parts[8].strip() == "1")
                 state["telemetry_time"] = now
             elif parts[0].startswith("e"):
                 if parts[0] == "e" and len(parts) >= 3:
@@ -146,7 +149,8 @@ Bridge.provide("evt", on_evt)
 
 
 def send(cmd: str):
-    Bridge.call("cmd", cmd)
+    with bridge_lock:
+        Bridge.call("cmd", cmd)
 
 
 def clear_command_events():

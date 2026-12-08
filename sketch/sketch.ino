@@ -42,7 +42,7 @@ static const uint8_t MOTOR_RELAY_PIN = A0;
 static const uint32_t DEFAULT_COMMAND_TIMEOUT_MS = 700;
 
 static const bool MOTOR_RELAY_ACTIVE_LOW = true;
-static const uint32_t MOTOR_RELAY_POWERUP_MS = 20;
+static const uint32_t MOTOR_RELAY_POWERUP_MS = 40;
 static const uint32_t MOTOR_RELAY_OFF_DELAY_MS = 5000UL;
 
 static const uint32_t ECHO_TIMEOUT_US = 10000UL;
@@ -846,6 +846,7 @@ void startDrive(float cm) {
   requestedRight = 0;
 
   driveActive = true;
+  ensureMotorPowerOn();
 
   Host.print("dSTART,");
   Host.println(cm, 1);
@@ -881,6 +882,7 @@ void guideDrive(float cm, float targetYaw) {
     requestedRight = 0;
 
     driveActive = true;
+    ensureMotorPowerOn();
 
     Host.print("dSTART,");
     Host.println(cm, 1);
@@ -1024,6 +1026,7 @@ void startTurn(int physicalDirection, float degrees) {
 
   turnPhase = TURN_ROTATING;
   turnActive = true;
+  ensureMotorPowerOn();
 
   Host.print("tSTART,");
   Host.print((turnDirection > 0) ? "LEFT," : "RIGHT,");
@@ -1544,7 +1547,9 @@ void reportTelemetry() {
   Host.print(',');
   Host.print(state);
   Host.print(',');
-  Host.println(imuReady ? 1 : 0);
+  Host.print(imuReady ? 1 : 0);
+  Host.print(',');
+  Host.println(motorPowerOn ? 1 : 0);
 }
 
 void reportWheelRPM() {
