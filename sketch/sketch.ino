@@ -1542,7 +1542,9 @@ void reportTelemetry() {
   Host.print(',');
   Host.print(rightDistanceCm);
   Host.print(',');
-  Host.println(state);
+  Host.print(state);
+  Host.print(',');
+  Host.println(imuReady ? 1 : 0);
 }
 
 void reportWheelRPM() {

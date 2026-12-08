@@ -111,14 +111,27 @@ def on_evt(line: str):
                 state["center_cm"] = int(float(parts[4]))
                 state["right_cm"] = int(float(parts[5]))
                 state["motion_state"] = int(parts[6])
+                if len(parts) >= 8:
+                    state["imu_ready"] = (parts[7].strip() == "1")
+                elif abs(state["yaw_deg"]) > 0.001:
+                    state["imu_ready"] = True
                 state["telemetry_time"] = now
-            elif parts[0] == "e" and len(parts) >= 3:
-                state["left_ticks"] = int(parts[1])
-                state["right_ticks"] = int(parts[2])
-            elif parts[0] == "w" and len(parts) >= 3:
-                state["left_rpm"] = float(parts[1])
-                state["right_rpm"] = float(parts[2])
-                state["rpm_time"] = now
+            elif parts[0].startswith("e"):
+                if parts[0] == "e" and len(parts) >= 3:
+                    state["left_ticks"] = int(parts[1])
+                    state["right_ticks"] = int(parts[2])
+                elif len(parts[0]) > 1 and len(parts) >= 2:
+                    state["left_ticks"] = int(parts[0][1:])
+                    state["right_ticks"] = int(parts[1])
+            elif parts[0].startswith("w"):
+                if parts[0] == "w" and len(parts) >= 3:
+                    state["left_rpm"] = float(parts[1])
+                    state["right_rpm"] = float(parts[2])
+                    state["rpm_time"] = now
+                elif len(parts[0]) > 1 and len(parts) >= 2:
+                    state["left_rpm"] = float(parts[0][1:])
+                    state["right_rpm"] = float(parts[1])
+                    state["rpm_time"] = now
     except (ValueError, IndexError):
         pass
 
@@ -652,7 +665,8 @@ def navigation_worker():
                 locked_target_yaw = wrap_angle_180(float(s["yaw_deg"]) + bearing)
 
             if distance <= STOP_DISTANCE_CM:
-                send("x")
+                if s["motion_state"] != 0 or s["nav_state"] != "ARRIVED":
+                    send("x")
                 was_tracking = False
                 set_nav_state("ARRIVED", locked_target_yaw, distance)
                 time.sleep(0.4)
