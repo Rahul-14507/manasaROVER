@@ -283,7 +283,7 @@ def camera_worker():
                     state["tag_bearing"] = bearing
                     state["tag_distance"] = distance
                     state["tag_target_yaw"] = (
-                        wrap_angle_180(yaw_now + bearing)
+                        wrap_angle_180(yaw_now - bearing)
                         if yaw_now is not None
                         else None
                     )
@@ -666,7 +666,7 @@ def navigation_worker():
             if s["tag_target_yaw"] is not None:
                 locked_target_yaw = float(s["tag_target_yaw"])
             elif s["yaw_deg"] is not None:
-                locked_target_yaw = wrap_angle_180(float(s["yaw_deg"]) + bearing)
+                locked_target_yaw = wrap_angle_180(float(s["yaw_deg"]) - bearing)
 
             if distance <= STOP_DISTANCE_CM:
                 if s["motion_state"] != 0 or s["nav_state"] != "ARRIVED":

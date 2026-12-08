@@ -22,12 +22,13 @@ static const uint8_t LEFT_ECHO = 5;
 static const uint8_t RIGHT_TRIG = 12;
 static const uint8_t RIGHT_ECHO = 13;
 
-static const uint8_t IN1 = 10;
-static const uint8_t IN2 = 9;
-static const uint8_t IN3 = 8;
-static const uint8_t IN4 = 7;
-static const uint8_t ENA = 11;
-static const uint8_t ENB = 6;
+// Motor driver pins (swapped channels so IN1/IN2/ENA = physical LEFT, IN3/IN4/ENB = physical RIGHT)
+static const uint8_t IN1 = 8;
+static const uint8_t IN2 = 7;
+static const uint8_t IN3 = 10;
+static const uint8_t IN4 = 9;
+static const uint8_t ENA = 6;
+static const uint8_t ENB = 11;
 
 static const uint8_t ENCODER_LEFT_PIN = A2;
 static const uint8_t ENCODER_RIGHT_PIN = A3;
@@ -89,7 +90,7 @@ static const uint32_t DRIVE_IMU_STALE_MS = 300;
 
 // -------------------- TURN CONFIGURATION --------------------
 
-static const int8_t LEFT_TURN_YAW_SIGN = -1;
+static const int8_t LEFT_TURN_YAW_SIGN = +1;
 
 // Hard-turn PWMs tuned for heavier rover chassis
 static const int TURN_PWM_FAST = 255;
