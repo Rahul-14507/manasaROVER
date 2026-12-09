@@ -1,2 +1,6 @@
 # ignore app cache folder
 .cache/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
