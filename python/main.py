@@ -20,10 +20,16 @@ import cv2
 from arduino.app_utils import App, Bridge
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from navigator import CM_PER_TICK, HospitalMap, PathRecorder, wrap_angle_180
+from navigator import (
+    CM_PER_TICK,
+    HospitalMap,
+    PathRecorder,
+    simplify_segments,
+    wrap_angle_180,
+)
 
 # ------------------------- CONFIG -------------------------
-CAMERA_INDEX = "/dev/video2"
+CAMERA_INDEX = "/dev/video0"
 FRAME_W, FRAME_H = 640, 480
 CAMERA_HFOV_DEG = 65.0
 TAG_SIZE_CM = 15.0
@@ -34,7 +40,7 @@ DOCK_DIST_TOL_CM = 5.0
 AUTO_DOCK_MIN_TRAVEL_CM = 15.0
 MAX_DRIVE_STEP_CM = 60.0
 MAX_HARD_TURN_DEG = 45.0
-SHARP_TURN_DEG = 18.0
+SHARP_TURN_DEG = 20.0
 BASE_DRIVE_PWM = 150
 MIN_DRIVE_PWM = 150
 MANUAL_FWD_PWM = 150
@@ -59,7 +65,7 @@ CHAIN_LEAD_CM = 30.0
 # Replay (teach-and-repeat)
 PIVOT_THRESHOLD_DEG = 10.0
 MAX_TURN_CHUNK_DEG = 80.0
-REPLAY_OBSTACLE_STOP_CM = 45.0
+REPLAY_OBSTACLE_STOP_CM = 30.0
 OBSTACLE_WAIT_TIMEOUT_S = 12.0
 SEG_NO_PROGRESS_S = 5.0
 EARLY_TAG_MAX_CM = 400.0
@@ -111,7 +117,9 @@ state = {
     "nav_target_yaw": None,
     "nav_target_distance": None,
     "auto_dock_next": True,
-    "record_phase": "IDLE",  # IDLE | PRE_DOCKING | RECORDING | AUTO_DOCKING | READY_TO_SAVE
+    "docked_tag0": False,
+    "tag0_dock_yaw": None,
+    "record_phase": "IDLE",  # IDLE | DOCKING_0 | RECORDING | AUTO_DOCKING | READY_TO_SAVE
     "record_from_tag": None,
     "record_target_tag": None,
     "record_started_at": 0.0,
@@ -121,6 +129,8 @@ state = {
     "delivery_status": "IDLE",
     "delivery_path": [],
     "delivery_step": "",
+    "delivery_arrived_seq": 0,
+    "delivery_arrived_msg": "",
     "last_event": "",
 }
 
@@ -509,11 +519,15 @@ def camera_worker():
 # ------------------------- MANUAL DRIVE & API ACTIONS -------------------------
 def stop_all_motion():
     with manual_lock:
+        prev_dir = manual_ctrl["dir"]
         manual_ctrl["action"] = "stop"
         manual_ctrl["dir"] = 0
         manual_ctrl["hold_yaw"] = None
         manual_ctrl["last_pwm"] = (0, 0)
         manual_ctrl["last_cmd_sent"] = 0.0
+    if recorder.active and prev_dir != 0:
+        s_now = snapshot()
+        recorder.update(s_now["left_ticks"], s_now["right_ticks"], s_now["yaw_deg"], prev_dir)
     send("x")
 
 
@@ -522,7 +536,7 @@ def handle_manual_action(action: str, speed: int = 150, throttle: float = 0.0, s
     throttle = max(-1.0, min(1.0, float(throttle)))
     steer = max(-1.0, min(1.0, float(steer)))
     with state_lock:
-        if state["mode"] in ("DELIVERING", "RECORD_PREP", "RECORD_DOCKING"):
+        if state["mode"] in ("DELIVERING", "DOCKING_0", "RECORD_PREP", "RECORD_DOCKING"):
             return False, "Manual controls locked during autonomous navigation"
         if state["mode"] != "MANUAL":
             state["mode"] = "MANUAL"
@@ -1020,6 +1034,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     .sonar-cell .lbl { font-size: 0.66rem; color: var(--muted); text-transform: uppercase; }
     .sonar-cell .val { font-family: ui-monospace, Consolas, monospace; font-size: 0.86rem; font-weight: 800; margin-top: 2px; }
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.72);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--panel);
+      border: 2px solid var(--ok);
+      border-radius: 12px;
+      padding: 20px 24px;
+      max-width: 360px;
+      width: 100%;
+      text-align: center;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.75);
+    }
+    .modal-card h3 { margin: 0 0 8px 0; color: #4ade80; font-size: 1.15rem; letter-spacing: 0.04em; }
+    .modal-card p { margin: 0 0 16px 0; color: var(--text); font-size: 0.92rem; }
   </style>
 </head>
 <body>
@@ -1091,8 +1128,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         <div class="ctrl-grid">
           <button class="btn-stop" id="btn_stop" onclick="ack(this); emergencyStop()">STOP (SPACE)</button>
-          <button id="btn_mode_manual" onclick="ack(this); setMode('MANUAL')">MANUAL</button>
-          <button id="btn_mode_tag" onclick="ack(this); setMode('TAG_FOLLOW')">TAG 0 FOLLOW</button>
+          <button id="btn_dock0" class="btn-blue" onclick="ack(this); dockTag0()">DOCK (TAG 0)</button>
+          <button id="btn_rec_start" class="btn-amber" onclick="ack(this); startRec()" disabled>REC PATH</button>
+          <button id="btn_rec_cancel" class="btn-stop" onclick="ack(this); cancelRec()" style="display:none;">CANCEL REC</button>
           <button id="btn_lock" onclick="ack(this); setLock(true)">LOCK BOX</button>
           <button id="btn_unlock" class="btn-amber" onclick="ack(this); setLock(false)">UNLOCK BOX</button>
         </div>
@@ -1105,33 +1143,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </div>
           <div class="row" style="margin-top:0;">
             <select id="deliver_dest" style="min-width:145px;"></select>
-            <button class="btn-go" onclick="ack(this); dispatchDelivery()">DELIVER</button>
-            <button class="btn-blue" onclick="ack(this); dispatchReturn()">RETURN (0)</button>
+            <button id="btn_deliver" class="btn-go" onclick="ack(this); dispatchDelivery()">DELIVER</button>
+            <button id="btn_return" class="btn-blue" onclick="ack(this); dispatchReturn()">RETURN (0)</button>
           </div>
         </div>
       </div>
 
       <div class="panel">
         <div class="panel-title">
-          <span>Teach &amp; Repeat Route Recorder</span>
+          <span>Teach &amp; Repeat Route Recorder (From Tag 0)</span>
           <span id="rec_cur_tag" class="small" style="color:var(--text);">--</span>
         </div>
         <div class="row" style="margin-top:0;">
-          <input type="number" id="rec_from_tag" placeholder="From Tag" style="width:92px;" />
-          <label class="small"><input type="checkbox" id="rec_auto_dock" checked onchange="setAutoDock(this.checked)" /> Auto-dock next tag</label>
-          <button id="btn_rec_start" class="btn-blue" onclick="ack(this); startRec(false)">DOCK &amp; RECORD</button>
-          <button id="btn_rec_here" onclick="ack(this); startRec(true)" title="Start recording immediately from current position">REC HERE</button>
-          <button id="btn_rec_cancel" class="btn-stop" onclick="ack(this); cancelRec()" style="display:none;">CANCEL REC</button>
-          <span class="small" style="margin-left:auto;">Status: <strong id="rec_status">OFF</strong></span>
+          <span class="small">Status: <strong id="rec_status">DOCK TAG 0 FIRST</strong></span>
+          <span class="small" style="margin-left:auto;" id="rec_live_stats">Click DOCK (TAG 0) to begin.</span>
         </div>
-        <div id="rec_save_box" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+        <div id="rec_save_box" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border); opacity:0.45;">
           <div class="row" style="margin-top:0;">
-            <input type="number" id="rec_to_tag" placeholder="Dest Tag ID" style="width:98px;" />
-            <input type="text" id="rec_name" placeholder="Room Name (e.g. Room 101)" style="flex:1; min-width:130px;" />
-            <label class="small"><input type="checkbox" id="rec_is_room" checked /> Room</label>
-            <button id="btn_rec_save" class="btn-go" onclick="ack(this); saveRec()">SAVE ROOM &amp; PATH</button>
+            <input type="number" id="rec_to_tag" placeholder="Dest Tag ID" style="width:98px;" disabled />
+            <input type="text" id="rec_name" placeholder="Room Name (e.g. Room 101)" style="flex:1; min-width:130px;" disabled />
+            <label class="small"><input type="checkbox" id="rec_is_room" checked disabled /> Room</label>
+            <button id="btn_rec_save" class="btn-go" onclick="ack(this); saveRec()" disabled>SAVE ROOM &amp; PATH</button>
           </div>
-          <div class="small" style="margin-top:4px;" id="rec_live_stats">Click Dock &amp; Record to start tracing a route.</div>
         </div>
         <div style="margin-top:8px; max-height:125px; overflow-y:auto;" id="map_list"></div>
       </div>
@@ -1180,7 +1213,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </div>
   </div>
 
-  <script>
+    <div id="arrived_modal" class="modal-backdrop">
+      <div class="modal-card">
+        <h3>DESTINATION REACHED</h3>
+        <p id="arrived_msg">Reached destination.</p>
+        <button class="btn-go" onclick="closeArrivedModal()" style="min-width:110px;">OK</button>
+      </div>
+    </div>
+
+    <script>
     const fmt = (v, unit = "", dec = 1) =>
       v === null || v === undefined ? "--" : `${Number(v).toFixed(dec)}${unit}`;
     const fmtSonar = (v) =>
@@ -1362,24 +1403,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    function startRec(skipDock = false) {
-      const ft = document.getElementById("rec_from_tag").value;
-      const body = ft === "" ? { skip_dock: skipDock } : { from_tag: Number(ft), skip_dock: skipDock };
-      postApi("/api/record/start", body);
+    async function dockTag0() {
+      const res = await postApi("/api/dock0", {});
+      if (!res.ok) alert(res.error || "Cannot start Tag 0 docking");
+    }
+
+    async function startRec() {
+      const res = await postApi("/api/record/start", { from_tag: 0, skip_dock: true });
+      if (!res.ok) alert(res.error || "Cannot start recording");
     }
     function cancelRec() { postApi("/api/record/stop", { save: false }); }
-    function saveRec() {
+    async function saveRec() {
       const tt = document.getElementById("rec_to_tag").value;
       const name = document.getElementById("rec_name").value.trim();
       const isRoom = document.getElementById("rec_is_room").checked;
       if (tt === "") return alert("Enter Destination Tag ID (or hold the tag in view).");
-      postApi("/api/record/stop", {
+      const res = await postApi("/api/record/stop", {
         save: true,
         to_tag: Number(tt),
         name: name || `Room ${tt}`,
         is_room: isRoom,
       });
+      if (!res.ok) {
+        alert(res.error || "Save failed");
+        return;
+      }
       document.getElementById("rec_name").value = "";
+      document.getElementById("rec_to_tag").value = "";
+    }
+    let lastArrivedSeq = null;
+    function closeArrivedModal() {
+      document.getElementById("arrived_modal").classList.remove("open");
     }
     function deleteNode(tagId) {
       if (confirm(`Delete Tag ${tagId} and its routes?`)) {
@@ -1439,10 +1493,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         (n.tag_id !== 0 ? `<button onclick="deleteNode(${n.tag_id})" style="padding:2px 7px;font-size:0.7rem;">Del</button>` : "") +
         `</div>`
       ).join("");
-      html += edges.map((e) =>
-        `<div class="route-item" style="color:var(--muted);">` +
-        `<span>Tag ${e.from_tag} &rarr; Tag ${e.to_tag} (${e.segments_count} segs, ${e.total_cm} cm${e.auto_reverse ? ", auto-rev" : ""})</span></div>`
-      ).join("");
+      html += edges.map((e) => {
+        const ts = e.turn_side === "L" ? ", Turn L" : (e.turn_side === "R" ? ", Turn R" : "");
+        return `<div class="route-item" style="color:var(--muted);">` +
+          `<span>Tag ${e.from_tag} &rarr; Tag ${e.to_tag} (${e.segments_count} segs, ${e.total_cm} cm${ts}${e.auto_reverse ? ", auto-rev" : ""})</span></div>`;
+      }).join("");
       listEl.innerHTML = html || `<div class="small">No rooms recorded yet.</div>`;
     }
 
@@ -1461,15 +1516,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         setPill("pill-cam", `CAM: ${d.camera_ok ? "LIVE" : "DOWN"}`, d.camera_ok ? "ok" : "bad");
         setPill("pill-lock", `BOX: ${d.lock_locked ? "LOCKED" : "UNLOCKED"}`, d.lock_locked ? "ok" : "warn");
 
-        document.getElementById("btn_mode_manual").classList.toggle("is-active", d.mode === "MANUAL");
-        document.getElementById("btn_mode_tag").classList.toggle("is-active", d.mode === "TAG_FOLLOW");
         document.getElementById("btn_lock").classList.toggle("is-active", Boolean(d.lock_locked));
         document.getElementById("btn_unlock").classList.toggle("is-active", !d.lock_locked);
 
         document.getElementById("delivery_status").textContent = d.delivery_status || "IDLE";
         document.getElementById("delivery_step").textContent = d.delivery_step ? ` — ${d.delivery_step}` : "";
 
-        manualAllowed = d.mode === "MANUAL";
+        const curTag = d.tag_fresh ? d.tag_id : d.last_known_tag_id;
+        document.getElementById("rec_cur_tag").textContent = curTag !== null && curTag !== undefined ? `Last/Cur: Tag ${curTag}` : "--";
+        const recPhase = d.record_phase || "IDLE";
+        const recBusy = recPhase !== "IDLE";
+        const isDocked0 = Boolean(d.docked_tag0);
+        const isDelivering = d.mode === "DELIVERING";
+        const isAutoDock = d.mode === "DOCKING_0" || d.mode === "RECORD_DOCKING" || recPhase === "DOCKING_0" || recPhase === "AUTO_DOCKING";
+        const hasRooms = (d.map?.nodes || []).some((n) => n.is_room || n.tag_id !== 0);
+
+        // Mutual exclusion across DOCK (Tag 0), REC, and DELIVER
+        document.getElementById("btn_dock0").disabled = isDelivering || isAutoDock || recBusy || isDocked0;
+        document.getElementById("btn_dock0").classList.toggle("is-active", isDocked0 || recPhase === "DOCKING_0");
+        document.getElementById("btn_rec_start").disabled = isDelivering || isAutoDock || recBusy || !isDocked0;
+        document.getElementById("btn_rec_start").style.display = recPhase === "RECORDING" || recPhase === "AUTO_DOCKING" || recPhase === "READY_TO_SAVE" ? "none" : "inline-block";
+        document.getElementById("btn_rec_cancel").style.display = recPhase === "RECORDING" || recPhase === "AUTO_DOCKING" || recPhase === "READY_TO_SAVE" ? "inline-block" : "none";
+        document.getElementById("btn_deliver").disabled = isDelivering || isAutoDock || recBusy || !hasRooms;
+        document.getElementById("btn_return").disabled = isDelivering || isAutoDock || recBusy || !hasRooms;
+
+        manualAllowed = d.mode === "MANUAL" && !isAutoDock && !isDelivering;
         document.getElementById("joy_left").classList.toggle("locked", !manualAllowed);
         document.getElementById("joy_right").classList.toggle("locked", !manualAllowed);
         document.querySelectorAll(".manual-btn").forEach((b) => { b.disabled = !manualAllowed; });
@@ -1482,47 +1553,50 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (stickHeartbeat) { clearInterval(stickHeartbeat); stickHeartbeat = null; }
         }
 
-        const curTag = d.tag_fresh ? d.tag_id : d.last_known_tag_id;
-        document.getElementById("rec_cur_tag").textContent = curTag !== null && curTag !== undefined ? `Last/Cur: Tag ${curTag}` : "--";
-        const fromInp = document.getElementById("rec_from_tag");
-        const recPhase = d.record_phase || "IDLE";
-        const recBusy = recPhase !== "IDLE";
-        if (!recBusy && document.activeElement !== fromInp && curTag !== null && curTag !== undefined) {
-          fromInp.value = curTag;
-        }
         const phaseLabels = {
-          IDLE: d.record_note || "OFF",
-          PRE_DOCKING: `DOCKING TAG ${d.record_from_tag}...`,
-          RECORDING: `RECORDING FROM TAG ${d.recording?.from_tag}`,
-          AUTO_DOCKING: `TAG ${d.record_target_tag} SPOTTED — AUTO-DOCKING...`,
-          READY_TO_SAVE: `DOCKED AT TAG ${d.record_target_tag} — SAVE NOW`,
+          IDLE: d.record_note || (isDocked0 ? "DOCKED AT TAG 0 — CLICK REC PATH" : "DOCK TAG 0 TO UNLOCK REC"),
+          DOCKING_0: "DOCKING TO TAG 0...",
+          RECORDING: "RECORDING FROM TAG 0 — STEER TO NEXT TAG",
+          AUTO_DOCKING: `TAG ${d.record_target_tag} IN FRAME — AUTO-DOCKING...`,
+          READY_TO_SAVE: `DOCKED AT TAG ${d.record_target_tag} — ENTER NAME & SAVE`,
         };
         document.getElementById("rec_status").textContent = phaseLabels[recPhase] || recPhase;
-        document.getElementById("rec_status").style.color = recPhase === "READY_TO_SAVE"
+        document.getElementById("rec_status").style.color = (recPhase === "READY_TO_SAVE" || isDocked0)
           ? "#22c55e"
-          : (recBusy ? "#f59e0b" : (d.record_note ? "#ef4444" : "var(--muted)"));
-        document.getElementById("btn_rec_start").style.display = recBusy ? "none" : "inline-block";
-        document.getElementById("btn_rec_here").style.display = recBusy ? "none" : "inline-block";
-        document.getElementById("btn_rec_cancel").style.display = recBusy ? "inline-block" : "none";
-        const canSave = ["RECORDING", "AUTO_DOCKING", "READY_TO_SAVE"].includes(recPhase);
+          : (recBusy || isDelivering ? "#f59e0b" : (d.record_note ? "#ef4444" : "var(--muted)"));
+
+        const canSave = recPhase === "READY_TO_SAVE";
         document.getElementById("btn_rec_save").disabled = !canSave;
-        document.getElementById("rec_save_box").style.opacity = canSave ? "1" : "0.55";
-        if (recBusy) {
+        document.getElementById("rec_to_tag").disabled = !canSave;
+        document.getElementById("rec_name").disabled = !canSave;
+        document.getElementById("rec_is_room").disabled = !canSave;
+        document.getElementById("rec_save_box").style.opacity = canSave ? "1" : "0.45";
+
+        if (recPhase === "RECORDING" || recPhase === "AUTO_DOCKING" || recPhase === "READY_TO_SAVE") {
           const segCount = d.pending_save_edge ? d.pending_save_edge.segments.length : (d.recording?.segments_count || 0);
+          const pendingCm = d.pending_save_edge ? 0 : (d.recording?.pending_cm || 0);
           const totCm = d.pending_save_edge
             ? d.pending_save_edge.segments.reduce((a, s) => a + s.cm, 0).toFixed(1)
             : (d.recording?.total_cm || 0);
-          document.getElementById("rec_live_stats").textContent = `Segments: ${segCount} | Total: ${totCm} cm`;
+          document.getElementById("rec_live_stats").textContent =
+            `Traced: ${totCm} cm (active ${pendingCm} cm) | Segments: ${segCount}`;
           const toInp = document.getElementById("rec_to_tag");
-          if (document.activeElement !== toInp) {
-            if (d.record_target_tag !== null && d.record_target_tag !== undefined) {
-              toInp.value = d.record_target_tag;
-            } else if (d.tag_fresh && d.tag_id !== d.recording?.from_tag) {
-              toInp.value = d.tag_id;
-            }
+          if (document.activeElement !== toInp && d.record_target_tag !== null && d.record_target_tag !== undefined) {
+            toInp.value = d.record_target_tag;
           }
         } else {
-          document.getElementById("rec_live_stats").textContent = "Click Dock & Record to start tracing a route.";
+          document.getElementById("rec_live_stats").textContent = isDocked0
+            ? "Tag 0 docked. Click REC PATH and drive until the next tag enters frame."
+            : "Click DOCK (TAG 0) first to calibrate start position.";
+        }
+
+        const arrSeq = Number(d.delivery_arrived_seq || 0);
+        if (lastArrivedSeq === null) {
+          lastArrivedSeq = arrSeq;
+        } else if (arrSeq > lastArrivedSeq) {
+          lastArrivedSeq = arrSeq;
+          document.getElementById("arrived_msg").textContent = d.delivery_arrived_msg || "Destination reached!";
+          document.getElementById("arrived_modal").classList.add("open");
         }
         if (d.map) renderMap(d.map);
 
@@ -1624,20 +1698,41 @@ class StreamHandler(BaseHTTPRequestHandler):
             delivery_abort.set()
             stop_all_motion()
             with state_lock:
-                if state["mode"] in ("RECORD_PREP", "RECORD_DOCKING") or state["record_phase"] in (
-                    "PRE_DOCKING",
-                    "AUTO_DOCKING",
-                ):
-                    recorder.cancel()
-                    state["record_phase"] = "IDLE"
-                    state["record_target_tag"] = None
-                    state["pending_save_edge"] = None
+                recorder.cancel()
+                state["record_phase"] = "IDLE"
+                state["docked_tag0"] = False
+                state["record_target_tag"] = None
+                state["pending_save_edge"] = None
                 state["mode"] = mode
                 state["active_target_tag_id"] = TARGET_TAG_ID if mode == "TAG_FOLLOW" else None
                 state["delivery_status"] = "IDLE"
                 state["delivery_step"] = ""
             set_nav_state("MANUAL_IDLE" if mode == "MANUAL" else "WAITING_TAG")
             self._send_json(200, {"ok": True, "mode": mode})
+            return
+
+        if self.path == "/api/dock0":
+            with state_lock:
+                if state["mode"] != "MANUAL" or state["record_phase"] != "IDLE":
+                    self._send_json(400, {"ok": False, "error": "Another operation is active"})
+                    return
+                if state["docked_tag0"]:
+                    self._send_json(400, {"ok": False, "error": "Already docked at Tag 0"})
+                    return
+            recorder.cancel()
+            delivery_abort.clear()
+            stop_all_motion()
+            with state_lock:
+                state["pending_save_edge"] = None
+                state["record_from_tag"] = 0
+                state["record_target_tag"] = None
+                state["record_note"] = ""
+                state["active_target_tag_id"] = 0
+                state["record_phase"] = "DOCKING_0"
+                state["delivery_status"] = "IDLE"
+                state["delivery_step"] = ""
+                state["mode"] = "DOCKING_0"
+            self._send_json(200, {"ok": True, "record_phase": "DOCKING_0"})
             return
 
         if self.path == "/api/record/config":
@@ -1656,52 +1751,41 @@ class StreamHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/record/start":
             s = snapshot()
-            from_tag = data.get("from_tag")
-            if from_tag is None:
-                from_tag = s["tag_id"] if s["tag_time"] and (time.monotonic() - s["tag_time"] < 1.5) else s["last_known_tag_id"]
-            if from_tag is None:
-                from_tag = 0
-            from_tag = int(from_tag)
-            skip_dock = bool(data.get("skip_dock", False))
+            if s["mode"] != "MANUAL" or s["record_phase"] != "IDLE":
+                self._send_json(400, {"ok": False, "error": "Busy with another operation"})
+                return
+            if not s["docked_tag0"]:
+                self._send_json(400, {"ok": False, "error": "Click DOCK (TAG 0) first"})
+                return
+            from_tag = 0
             recorder.cancel()
             delivery_abort.clear()
             stop_all_motion()
-            if skip_dock:
-                l_t, r_t = read_ticks(0.4)
-                s2 = snapshot()
-                start_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
-                vis_from = s2.get("visible_tags", {}).get(from_tag)
-                if vis_from and (time.monotonic() - vis_from["time"] < 1.0):
-                    start_yaw = wrap_angle_180(start_yaw - float(vis_from["bearing"]))
-                recorder.start(from_tag, start_yaw, l_t, r_t)
-                if str(from_tag) not in hospital_map.nodes:
-                    hospital_map.upsert_node(from_tag, f"Tag {from_tag}", is_room=(from_tag != 0), dock_yaw=start_yaw)
-                with state_lock:
-                    state["pending_save_edge"] = None
-                    state["record_from_tag"] = from_tag
-                    state["record_target_tag"] = None
-                    state["record_note"] = ""
-                    state["active_target_tag_id"] = None
-                    state["record_phase"] = "RECORDING"
-                    state["record_started_at"] = time.monotonic()
-                    state["delivery_status"] = "IDLE"
-                    state["delivery_step"] = ""
-                    state["mode"] = "MANUAL"
-                set_nav_state("MANUAL_IDLE")
-                self._send_json(200, {"ok": True, "record_phase": "RECORDING", "from_tag": from_tag})
-                return
-
+            l_t, r_t = read_ticks(0.4)
+            s2 = snapshot()
+            start_yaw = s2["tag0_dock_yaw"] if s2["tag0_dock_yaw"] is not None else (
+                float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
+            )
+            vis_from = s2.get("visible_tags", {}).get(0)
+            if vis_from and (time.monotonic() - vis_from["time"] < 1.0) and s2["yaw_deg"] is not None:
+                start_yaw = wrap_angle_180(float(s2["yaw_deg"]) - float(vis_from["bearing"]))
+            recorder.start(from_tag, start_yaw, l_t, r_t)
+            if "0" not in hospital_map.nodes:
+                hospital_map.upsert_node(0, "Pharmacy Base", is_room=False, dock_yaw=start_yaw)
             with state_lock:
                 state["pending_save_edge"] = None
+                state["docked_tag0"] = False
                 state["record_from_tag"] = from_tag
                 state["record_target_tag"] = None
                 state["record_note"] = ""
-                state["active_target_tag_id"] = from_tag
-                state["record_phase"] = "PRE_DOCKING"
+                state["active_target_tag_id"] = None
+                state["record_phase"] = "RECORDING"
+                state["record_started_at"] = time.monotonic()
                 state["delivery_status"] = "IDLE"
                 state["delivery_step"] = ""
-                state["mode"] = "RECORD_PREP"
-            self._send_json(200, {"ok": True, "record_phase": "PRE_DOCKING", "from_tag": from_tag})
+                state["mode"] = "MANUAL"
+            set_nav_state("MANUAL_IDLE")
+            self._send_json(200, {"ok": True, "record_phase": "RECORDING", "from_tag": from_tag})
             return
 
         if self.path == "/api/record/stop":
@@ -1711,9 +1795,10 @@ class StreamHandler(BaseHTTPRequestHandler):
                 recorder.cancel()
                 with state_lock:
                     state["record_phase"] = "IDLE"
+                    state["docked_tag0"] = False
                     state["record_target_tag"] = None
                     state["pending_save_edge"] = None
-                    if state["mode"] in ("RECORD_PREP", "RECORD_DOCKING"):
+                    if state["mode"] in ("DOCKING_0", "RECORD_PREP", "RECORD_DOCKING"):
                         state["mode"] = "MANUAL"
                     state["active_target_tag_id"] = None
                 self._send_json(200, {"ok": True, "saved": False})
@@ -1750,14 +1835,22 @@ class StreamHandler(BaseHTTPRequestHandler):
                 return
             hospital_map.upsert_node(to_tag, name, is_room=is_room, dock_yaw=rec["end_yaw"])
             hospital_map.upsert_edge(
-                rec["from_tag"], to_tag, rec["start_yaw"], rec["end_yaw"], rec["segments"], create_reverse=True
+                rec["from_tag"],
+                to_tag,
+                rec["start_yaw"],
+                rec["end_yaw"],
+                rec["segments"],
+                create_reverse=True,
+                spot_yaw=rec.get("spot_yaw"),
             )
             with state_lock:
                 state["last_known_tag_id"] = to_tag
+                state["docked_tag0"] = False
                 state["record_phase"] = "IDLE"
                 state["record_target_tag"] = None
                 state["pending_save_edge"] = None
                 state["active_target_tag_id"] = None
+                state["record_note"] = f"Saved {name} (Tag {to_tag})"
             self._send_json(200, {"ok": True, "saved": True, "edge": rec})
             return
 
@@ -1774,13 +1867,18 @@ class StreamHandler(BaseHTTPRequestHandler):
         if self.path == "/api/deliver":
             dest_tag = int(data.get("dest_tag", 0))
             s = snapshot()
+            if s["mode"] != "MANUAL" or s["record_phase"] != "IDLE":
+                self._send_json(400, {"ok": False, "error": "Finish or cancel current dock/record first"})
+                return
             now = time.monotonic()
             vis_fresh = [
                 v for v in s.get("visible_tags", {}).values() if (now - v["time"] < 1.5)
             ]
-            if vis_fresh:
+            if any(int(v["id"]) == 0 for v in vis_fresh) and dest_tag != 0:
+                start_tag = 0
+            elif vis_fresh:
                 start_tag = int(min(vis_fresh, key=lambda v: v["distance"])["id"])
-            elif s["last_known_tag_id"] is not None:
+            elif s["last_known_tag_id"] is not None and dest_tag == 0:
                 start_tag = int(s["last_known_tag_id"])
             else:
                 start_tag = 0
@@ -1796,6 +1894,7 @@ class StreamHandler(BaseHTTPRequestHandler):
                 return
             delivery_abort.clear()
             with state_lock:
+                state["docked_tag0"] = False
                 state["delivery_dest_tag"] = dest_tag
                 state["delivery_path"] = path
                 state["delivery_status"] = "STARTING"
@@ -1875,11 +1974,19 @@ def set_nav_state(nav_state, target_yaw=None, target_dist=None):
         print(f"NAV STATE: {nav_state}", flush=True)
 
 
-def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True, check_abort=True):
+def do_turn(
+    direction,
+    degrees,
+    max_deg=MAX_HARD_TURN_DEG,
+    abort_if_tag_lost=True,
+    check_abort=True,
+    watch_tag_id=None,
+):
     """Command a firmware gyro turn and wait for its result.
 
     Waits for the tSTART acknowledgement first, so a late 'tDONE,CANCELLED' left over from a
     previous turn can never be mistaken for the result of this one.
+    If watch_tag_id is set, stops immediately once that tag enters the frame cleanly.
     """
     degrees = max(1.0, min(float(degrees), float(max_deg), 179.0))
     clear_command_events()
@@ -1892,14 +1999,21 @@ def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=Tru
             send("x")
             return False
         s = snapshot()
-        if s["tag_time"] and time.monotonic() - s["tag_time"] < 0.6:
-            last_tag_seen = time.monotonic()
-        if abort_if_tag_lost and time.monotonic() - last_tag_seen > TAG_LOST_STOP_S:
+        now = time.monotonic()
+        if watch_tag_id is not None:
+            w_vis = s.get("visible_tags", {}).get(int(watch_tag_id))
+            if w_vis and (now - w_vis["time"] < 0.45) and w_vis.get("side_px", 0) >= 8:
+                send("x")
+                print(f"TURN: spotted Tag {watch_tag_id} mid-turn; stopping", flush=True)
+                return True
+        if s["tag_time"] and now - s["tag_time"] < 0.6:
+            last_tag_seen = now
+        if abort_if_tag_lost and now - last_tag_seen > TAG_LOST_STOP_S:
             send("x")
             print("NAV: target lost during turn; motors stopped", flush=True)
             return False
         try:
-            line = command_events.get(timeout=0.1)
+            line = command_events.get(timeout=0.08)
         except queue.Empty:
             continue
         if line.startswith("tERROR"):
@@ -1916,12 +2030,16 @@ def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=Tru
     return False
 
 
-def turn_to_yaw(target_yaw, tol=4.0, tries=4):
+def turn_to_yaw(target_yaw, tol=4.0, tries=4, watch_tag_id=None):
     """Closed-loop pivot to an absolute IMU yaw (splits big turns, retries after short/IMU-stale turns)."""
     for _ in range(tries):
         if aborted():
             return False
         s = snapshot()
+        if watch_tag_id is not None:
+            w_vis = s.get("visible_tags", {}).get(int(watch_tag_id))
+            if w_vis and (time.monotonic() - w_vis["time"] < TAG_FRESH_S):
+                return True
         cur = s["yaw_deg"]
         if cur is None:
             return False
@@ -1929,9 +2047,19 @@ def turn_to_yaw(target_yaw, tol=4.0, tries=4):
         if abs(diff) <= tol:
             return True
         direction = "L" if diff > 0 else "R"
-        do_turn(direction, min(abs(diff), MAX_TURN_CHUNK_DEG), max_deg=MAX_TURN_CHUNK_DEG, abort_if_tag_lost=False)
+        do_turn(
+            direction,
+            min(abs(diff), MAX_TURN_CHUNK_DEG),
+            max_deg=MAX_TURN_CHUNK_DEG,
+            abort_if_tag_lost=False,
+            watch_tag_id=watch_tag_id,
+        )
         time.sleep(0.25)  # let yaw telemetry settle
     s = snapshot()
+    if watch_tag_id is not None:
+        w_vis = s.get("visible_tags", {}).get(int(watch_tag_id))
+        if w_vis and (time.monotonic() - w_vis["time"] < TAG_FRESH_S):
+            return True
     if s["yaw_deg"] is None:
         return False
     return abs(wrap_angle_180(target_yaw - float(s["yaw_deg"]))) <= tol * 2.0
@@ -1950,12 +2078,16 @@ def read_ticks(timeout=0.5):
     return s["left_ticks"], s["right_ticks"]
 
 
-def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance, allow_coast=True):
+def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance, allow_coast=True, avoid_obstacles=True):
     """Run one iteration of IMU-guided AprilTag homing. Returns (was_tracking, locked_target_yaw, locked_distance, arrived)."""
     tag_age = (now - s["tag_time"]) if s["tag_time"] else 999.0
     tag_fresh = tag_age < TAG_FRESH_S
-    coast_limit = TAG_CLOSE_COAST_S if (locked_distance is not None and locked_distance < STOP_DISTANCE_CM + 25.0) else TAG_COAST_S
-    tag_coasting = allow_coast and (not tag_fresh) and was_tracking and (tag_age < coast_limit)
+    if allow_coast:
+        coast_limit = TAG_CLOSE_COAST_S if (locked_distance is not None and locked_distance < STOP_DISTANCE_CM + 25.0) else TAG_COAST_S
+    else:
+        # Only ride out 1-2 dropped/blurred frames (~0.25 s); never drive blind if tag leaves frame
+        coast_limit = 0.25
+    tag_coasting = (not tag_fresh) and was_tracking and (tag_age < coast_limit)
 
     if not tag_fresh and not tag_coasting:
         set_nav_state("WAITING_TAG")
@@ -1984,14 +2116,15 @@ def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance
 
     telemetry_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
     center_cm = s["center_cm"]
-    # Target is STOP_DISTANCE_CM (70 cm), so <= 35 cm is always an obstacle / imminent wall crash.
-    if telemetry_fresh and center_cm is not None and center_cm <= OBSTACLE_STOP_CM:
+    # During continuous TAG_FOLLOW avoid obstacles; during dock_at_tag, let dock_at_tag stop/back up instead of swinging away from the tag.
+    if avoid_obstacles and telemetry_fresh and center_cm is not None and center_cm <= OBSTACLE_STOP_CM:
         send("x")
         set_nav_state("OBSTACLE_TURN", locked_target_yaw, distance)
         left_cm = s["left_cm"] if s["left_cm"] is not None else 0
         right_cm = s["right_cm"] if s["right_cm"] is not None else 0
         avoid_dir = "L" if left_cm >= right_cm else "R"
-        send("c-185,-185")
+        print(f"NAV: obstacle C={center_cm} L={left_cm} R={right_cm} -> turning {avoid_dir}", flush=True)
+        send("c-150,-150")
         time.sleep(0.25)
         send("x")
         do_turn(avoid_dir, OBSTACLE_TURN_DEG, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=False)
@@ -2001,7 +2134,9 @@ def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance
         send("x")
         set_nav_state("SHARP_TURN", locked_target_yaw, distance)
         direction = "R" if bearing > 0 else "L"
-        do_turn(direction, abs(bearing), max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True)
+        step_deg = max(3.0, min(abs(bearing) * 0.75, 15.0))
+        print(f"NAV: sharp turn {direction} {step_deg:.1f} deg (tag bearing={bearing:+.1f}, dist={distance:.0f})", flush=True)
+        do_turn(direction, step_deg, max_deg=15.0, abort_if_tag_lost=False)
         return False, locked_target_yaw, locked_distance, False
 
     if s["imu_ready"] and locked_target_yaw is not None:
@@ -2052,18 +2187,139 @@ def _sample_fresh_tag(target_tag_id: int, samples: int = 3, max_wait_s: float = 
     return sum(dists) / len(dists), sum(bearings) / len(bearings)
 
 
-def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
+def _find_fresh_tag(target_tag_id: int, wait_s: float = 0.30):
+    """Wait briefly while stationary to see if target_tag_id is freshly visible."""
+    tid = int(target_tag_id)
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and not aborted():
+        s = snapshot()
+        now = time.monotonic()
+        vis = s.get("visible_tags", {}).get(tid)
+        if vis and (now - vis["time"] < TAG_FRESH_S):
+            return vis
+        time.sleep(0.05)
+    return None
+
+
+def scan_for_tag(
+    target_tag_id: int,
+    preferred_dir=None,
+    search_mode: str = "oscillate",
+    last_dist=None,
+    back_up_if_close: bool = True,
+):
+    """Sweep left/right by nudging (like a servo pan) until target_tag_id enters view, then center it."""
+    tid = int(target_tag_id)
+    send("x")
+    time.sleep(0.22)
+    vis = _find_fresh_tag(tid, wait_s=0.28)
+    if vis is not None:
+        return vis
+
+    s = snapshot()
+    tele_fresh = s["telemetry_time"] and (time.monotonic() - s["telemetry_time"] < 0.8)
+    if back_up_if_close and (
+        (last_dist is not None and last_dist < 90.0)
+        or (tele_fresh and s["center_cm"] is not None and s["center_cm"] <= 55)
+    ):
+        send("c-150,-150")
+        time.sleep(0.28)
+        send("x")
+        time.sleep(0.20)
+        vis = _find_fresh_tag(tid, wait_s=0.28)
+        if vis is not None:
+            return vis
+
+    s = snapshot()
+    scan_center_yaw = float(s["yaw_deg"]) if (s["imu_ready"] and s["yaw_deg"] is not None) else None
+    pref = "L" if preferred_dir == "L" else "R"
+    sign = 1.0 if pref == "L" else -1.0  # +yaw = Left, -yaw = Right
+
+    if search_mode == "side_bias":
+        raw_offsets = [12, 24, 38, 54, -15, 72, -32, 92, -52]
+    else:
+        raw_offsets = [12, -12, 24, -24, 38, -38, 55, -55, 75, -75]
+
+    print(
+        f"SCAN[{tid}]: mode={search_mode} pref={pref} center_yaw={scan_center_yaw}",
+        flush=True,
+    )
+
+    if scan_center_yaw is not None:
+        for off in raw_offsets:
+            if aborted():
+                send("x")
+                return None
+            goal_yaw = wrap_angle_180(scan_center_yaw + sign * off)
+            turn_to_yaw(goal_yaw, tol=4.0, tries=2, watch_tag_id=tid)
+            send("x")
+            time.sleep(0.18)
+            vis = _find_fresh_tag(tid, wait_s=0.32)
+            if vis is not None:
+                print(
+                    f"SCAN[{tid}]: found at offset {sign * off:+.0f} deg "
+                    f"(bearing={vis['bearing']:+.1f}, dist={vis['distance']:.0f})",
+                    flush=True,
+                )
+                break
+    else:
+        # Fallback timed nudges when IMU yaw is unavailable
+        rel_steps = (
+            [(pref, 0.16), (pref, 0.16), (pref, 0.16), ("R" if pref == "L" else "L", 0.50)]
+            if search_mode == "side_bias"
+            else [
+                (pref, 0.15),
+                ("R" if pref == "L" else "L", 0.30),
+                (pref, 0.45),
+                ("R" if pref == "L" else "L", 0.60),
+            ]
+        )
+        for d_dir, dur in rel_steps:
+            if aborted():
+                send("x")
+                return None
+            send(f"c-{MANUAL_TURN_PWM},{MANUAL_TURN_PWM}" if d_dir == "L" else f"c{MANUAL_TURN_PWM},-{MANUAL_TURN_PWM}")
+            time.sleep(dur)
+            send("x")
+            time.sleep(0.18)
+            vis = _find_fresh_tag(tid, wait_s=0.32)
+            if vis is not None:
+                break
+
+    if vis is None:
+        send("x")
+        return None
+
+    # Correct facing toward the newly acquired tag before resuming docking
+    if abs(float(vis["bearing"])) > ALIGN_TOLERANCE_DEG and snapshot()["imu_ready"]:
+        corr_dir = "R" if vis["bearing"] > 0 else "L"
+        corr_deg = max(3.0, min(abs(float(vis["bearing"])) * 0.85, 15.0))
+        do_turn(corr_dir, corr_deg, max_deg=15.0, abort_if_tag_lost=False)
+        time.sleep(0.18)
+        settled_vis = _find_fresh_tag(tid, wait_s=0.25)
+        if settled_vis is not None:
+            vis = settled_vis
+    return vis
+
+
+def dock_at_tag(target_tag_id: int, timeout_s: float = 40.0, preferred_dir=None) -> bool:
     """Autonomously dock with tag centered (|bearing| <= ALIGN_TOLERANCE_DEG) at STOP_DISTANCE_CM."""
     tid = int(target_tag_id)
     with state_lock:
         state["active_target_tag_id"] = tid
     was_t, lock_yaw, lock_dist = False, None, None
-    last_seen_bearing = 0.0
+    init_vis = snapshot().get("visible_tags", {}).get(tid)
+    if init_vis is not None:
+        last_seen_bearing = float(init_vis["bearing"])
+        last_seen_dist = float(init_vis["distance"])
+    else:
+        last_seen_bearing = -15.0 if preferred_dir == "L" else (15.0 if preferred_dir == "R" else 0.0)
+        last_seen_dist = None
     settle_retries = 0
     miss_avg = 0
-    recover_step = 0
     lost_since = None
     deadline = time.monotonic() + timeout_s
+    print(f"DOCK[{tid}]: start (seed_bearing={last_seen_bearing:+.1f})", flush=True)
 
     while time.monotonic() < deadline and not aborted():
         s = snapshot()
@@ -2083,10 +2339,10 @@ def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
 
         if fresh:
             lost_since = None
-            recover_step = 0
             dist = float(vis["distance"])
             bearing = float(vis["bearing"])
             last_seen_bearing = bearing
+            last_seen_dist = dist
 
             # Stage 2: Precision center settle once at target distance
             if dist <= STOP_DISTANCE_CM + 2.0:
@@ -2099,14 +2355,27 @@ def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
                         time.sleep(0.1)
                         continue
                     miss_avg = 0
-                    avg_d, avg_b = dist, bearing
+                    set_nav_state("TAG_SEARCH_SCAN", lock_yaw, last_seen_dist)
+                    found_vis = scan_for_tag(
+                        tid,
+                        preferred_dir="R" if last_seen_bearing >= 0 else "L",
+                        search_mode="oscillate",
+                        last_dist=last_seen_dist,
+                        back_up_if_close=True,
+                    )
+                    if found_vis is None:
+                        break
+                    last_seen_bearing = float(found_vis["bearing"])
+                    last_seen_dist = float(found_vis["distance"])
+                    was_t = False
+                    continue
                 else:
                     miss_avg = 0
 
                 if (
                     (abs(avg_d - STOP_DISTANCE_CM) <= DOCK_DIST_TOL_CM and abs(avg_b) <= ALIGN_TOLERANCE_DEG)
                     or (settle_retries >= 3 and abs(avg_d - STOP_DISTANCE_CM) <= 8.0 and abs(avg_b) <= 6.0)
-                    or settle_retries >= 5
+                    or settle_retries >= 6
                 ):
                     send("x")
                     set_nav_state("ARRIVED", lock_yaw, avg_d)
@@ -2126,7 +2395,7 @@ def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
                         send("x")
                         time.sleep(0.12)
                     turn_dir = "R" if avg_b > 0 else "L"
-                    do_turn(turn_dir, min(abs(avg_b), 25.0), max_deg=25.0, abort_if_tag_lost=False)
+                    do_turn(turn_dir, max(3.0, min(abs(avg_b) * 0.85, 15.0)), max_deg=15.0, abort_if_tag_lost=False)
                 else:
                     yaw_now = float(s["yaw_deg"]) if s["yaw_deg"] is not None else 0.0
                     aim_y = wrap_angle_180(yaw_now - avg_b)
@@ -2157,28 +2426,29 @@ def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
                 s["tag_target_yaw"] = vis["target_yaw"]
                 s["tag_time"] = vis["time"]
 
-            # Out of sight: stop immediately (no blind coasting into a wall), back up slightly, then sweep
-            if not was_t and (now - lost_since) > 0.55:
+            # Out of sight: stop quickly and run left/right nudge sweep to reacquire tag
+            if not was_t and (now - lost_since) > 0.35:
                 send("x")
-                if recover_step == 0:
-                    send("c-150,-150")
-                    time.sleep(0.35)
-                    send("x")
-                elif recover_step == 1:
-                    first_dir = "R" if last_seen_bearing >= 0 else "L"
-                    do_turn(first_dir, 18.0, max_deg=25.0, abort_if_tag_lost=False)
-                elif recover_step == 2:
-                    opp_dir = "L" if last_seen_bearing >= 0 else "R"
-                    do_turn(opp_dir, 36.0, max_deg=45.0, abort_if_tag_lost=False)
-                else:
+                set_nav_state("TAG_SEARCH_SCAN", lock_yaw, last_seen_dist)
+                pref = "R" if last_seen_bearing >= 0 else "L"
+                print(f"DOCK[{tid}]: lost tag -> nudge scan (pref={pref}, last_b={last_seen_bearing:+.1f})", flush=True)
+                found_vis = scan_for_tag(
+                    tid,
+                    preferred_dir=pref,
+                    search_mode="oscillate",
+                    last_dist=last_seen_dist,
+                    back_up_if_close=True,
+                )
+                if found_vis is None:
                     break
-                recover_step += 1
-                lost_since = time.monotonic()
-                time.sleep(0.15)
+                last_seen_bearing = float(found_vis["bearing"])
+                last_seen_dist = float(found_vis["distance"])
+                lost_since = None
+                was_t = False
                 continue
 
         was_t, lock_yaw, lock_dist, arrived = run_tag_homing_step(
-            s, now, was_t, lock_yaw, lock_dist, allow_coast=False
+            s, now, was_t, lock_yaw, lock_dist, allow_coast=False, avoid_obstacles=False
         )
         if arrived:
             was_t = False
@@ -2202,22 +2472,32 @@ def delivery_fail(status, step):
     set_nav_state("MANUAL_IDLE")
 
 
-def wait_obstacle_clear(target_yaw):
-    """Stand still until center sonar clears (with hysteresis). False on timeout or abort."""
+def wait_obstacle_clear(target_yaw, check_tag_id=None):
+    """Stand still until center sonar clears (with hysteresis). Returns CLEAR, TAG_SPOTTED, ABORT, or TIMEOUT."""
     send("x")
     t0 = time.monotonic()
     while time.monotonic() - t0 < OBSTACLE_WAIT_TIMEOUT_S:
         if aborted():
-            return False
+            return "ABORT"
         s = snapshot()
+        now = time.monotonic()
+        if check_tag_id is not None:
+            vis_to = s.get("visible_tags", {}).get(int(check_tag_id))
+            if (
+                vis_to
+                and (now - vis_to["time"] < TAG_FRESH_S)
+                and vis_to["distance"] <= EARLY_TAG_MAX_CM
+                and (s.get("tag_streaks", {}).get(int(check_tag_id), 0) >= 2 or vis_to.get("side_px", 0) >= 10)
+            ):
+                return "TAG_SPOTTED"
         c = s["center_cm"]
         if c is None or c > REPLAY_OBSTACLE_STOP_CM + 10.0:
-            return True
+            return "CLEAR"
         with state_lock:
             state["delivery_status"] = "OBSTACLE_WAIT"
         set_nav_state("WAITING_OBSTACLE", target_yaw)
         time.sleep(0.2)
-    return False
+    return "TIMEOUT"
 
 
 def replay_reverse(seg_cm, target_yaw):
@@ -2274,8 +2554,11 @@ def drive_forward_until(seg_cm, target_yaw, check_tag_id=None, lead_cm=DRIVE_LEA
 
         tele_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
         if tele_fresh and s["center_cm"] is not None and s["center_cm"] <= REPLAY_OBSTACLE_STOP_CM:
-            if not wait_obstacle_clear(target_yaw):
-                return ("ABORT" if aborted() else "OBSTACLE_TIMEOUT"), best
+            obs_res = wait_obstacle_clear(target_yaw, check_tag_id=check_tag_id)
+            if obs_res == "TAG_SPOTTED":
+                return "TAG_SPOTTED", best
+            if obs_res != "CLEAR":
+                return ("ABORT" if obs_res == "ABORT" or aborted() else "OBSTACLE_TIMEOUT"), best
             last_prog = time.monotonic()
             continue
 
@@ -2311,7 +2594,8 @@ def drive_forward_until(seg_cm, target_yaw, check_tag_id=None, lead_cm=DRIVE_LEA
 
 def replay_edge(edge, yaw_offset, leg_idx, total_legs, is_final_leg):
     to_tag = edge["to_tag"]
-    segments = edge.get("segments", [])
+    segments = simplify_segments(edge.get("segments", []))
+    turn_side = edge.get("turn_side", "CENTER")
     early_tag_spotted = False
 
     for seg_idx, seg in enumerate(segments):
@@ -2332,7 +2616,13 @@ def replay_edge(edge, yaw_offset, leg_idx, total_legs, is_final_leg):
         if abs(yaw_diff) >= PIVOT_THRESHOLD_DEG:
             send("x")
             set_nav_state("PATH_PIVOT", target_yaw)
-            turn_to_yaw(target_yaw, tol=4.0)
+            turn_to_yaw(target_yaw, tol=4.0, watch_tag_id=to_tag)
+            s_chk = snapshot()
+            vis_chk = s_chk.get("visible_tags", {}).get(int(to_tag))
+            if vis_chk and (time.monotonic() - vis_chk["time"] < TAG_FRESH_S):
+                send("x")
+                early_tag_spotted = True
+                break
 
         if seg_dir < 0:
             set_nav_state(f"PATH_REV_{seg_idx + 1}", target_yaw, round(seg_cm, 1))
@@ -2350,13 +2640,20 @@ def replay_edge(edge, yaw_offset, leg_idx, total_legs, is_final_leg):
                 if abs(wrap_angle_180(nxt_yaw - target_yaw)) < PIVOT_THRESHOLD_DEG:
                     lead_cm = CHAIN_LEAD_CM
 
-        check_tid = to_tag if seg_idx >= max(0, len(segments) - 2) else None
+        # Check for target tag entering the frame on EVERY segment so we stop immediately and dock
         set_nav_state(f"PATH_SEG_{seg_idx + 1}", target_yaw, round(seg_cm, 1))
-        res, _ = drive_forward_until(seg_cm, target_yaw, check_tag_id=check_tid, lead_cm=lead_cm)
+        res, _ = drive_forward_until(seg_cm, target_yaw, check_tag_id=to_tag, lead_cm=lead_cm)
 
         if res == "TAG_SPOTTED":
             send("x")
             early_tag_spotted = True
+            break
+        if res == "OBSTACLE_TIMEOUT" and seg_idx == len(segments) - 1 and turn_side in ("L", "R"):
+            print(
+                f"REPLAY: corner/wall ahead on last segment before {turn_side} turn; advancing to turn & search",
+                flush=True,
+            )
+            send("x")
             break
         if res != "DONE":
             send("x")
@@ -2376,26 +2673,20 @@ def execute_delivery():
     dest_node = hospital_map.nodes.get(str(dest_tag), {})
     dest_name = dest_node.get("name", f"Tag {dest_tag}")
 
-    # Step 0: Pre-dock onto start tag if visible in frame (like c1e49fe), otherwise replay from current pose
+    # Step 0: Always dock onto starting tag (Tag 0) first to adjust position/yaw drift
     if path:
         start_tag = path[0]["from_tag"]
-        vis_start = s.get("visible_tags", {}).get(start_tag)
-        if not (vis_start and (time.monotonic() - vis_start["time"] < 1.5)):
-            time.sleep(0.4)
-            s = snapshot()
-            vis_start = s.get("visible_tags", {}).get(start_tag)
-        if vis_start and (time.monotonic() - vis_start["time"] < 1.5):
-            with state_lock:
-                state["delivery_status"] = f"PRE_DOCKING_TAG_{start_tag}"
-                state["delivery_step"] = f"Auto-docking at Tag {start_tag} before departure"
-            docked_start = dock_at_tag(start_tag, timeout_s=30.0)
-            if not docked_start:
-                delivery_fail(
-                    f"FAILED_DOCK_TAG_{start_tag}",
-                    f"Could not dock onto start Tag {start_tag}; move closer/aim at tag",
-                )
-                return
-            time.sleep(0.20)
+        with state_lock:
+            state["delivery_status"] = f"PRE_DOCKING_TAG_{start_tag}"
+            state["delivery_step"] = f"Docking at Tag {start_tag} to adjust drift"
+        docked_start = dock_at_tag(start_tag, timeout_s=35.0)
+        if not docked_start:
+            delivery_fail(
+                f"FAILED_DOCK_TAG_{start_tag}",
+                f"Could not dock onto start Tag {start_tag}; keep Tag {start_tag} in frame and retry",
+            )
+            return
+        time.sleep(0.20)
 
     yaw_offset = None
     total_legs = len(path)
@@ -2433,21 +2724,50 @@ def execute_delivery():
             delivery_fail(res, f"Leg {leg_idx + 1}/{total_legs} halted ({res}) before Tag {to_tag}")
             return
 
-        # Turn toward expected tag facing angle if not yet visible before docking
+        # Turn toward learned spot facing angle if tag is not yet visible
+        spot_target = float(edge.get("spot_yaw", edge.get("end_yaw", edge["start_yaw"])))
+        turn_side = edge.get("turn_side")
+        if turn_side not in ("L", "R", "CENTER"):
+            net_turn = wrap_angle_180(spot_target - expected_dock_yaw)
+            turn_side = "L" if net_turn > 8.0 else ("R" if net_turn < -8.0 else "CENTER")
+
         s = snapshot()
         vis_to = s.get("visible_tags", {}).get(to_tag)
         if not (vis_to and (time.monotonic() - vis_to["time"] < TAG_FRESH_S)):
-            face_yaw = wrap_angle_180(float(edge.get("end_yaw", edge["start_yaw"])) - yaw_offset)
+            face_yaw = wrap_angle_180(spot_target - yaw_offset)
             set_nav_state("FACE_TAG", face_yaw)
-            turn_to_yaw(face_yaw, tol=6.0)
-            time.sleep(0.25)
+            turn_to_yaw(face_yaw, tol=6.0, watch_tag_id=to_tag)
+            time.sleep(0.22)
+
+        # If still not visible, search toward the learned turn side via left/right nudges
+        s = snapshot()
+        vis_to = s.get("visible_tags", {}).get(to_tag)
+        if not (vis_to and (time.monotonic() - vis_to["time"] < TAG_FRESH_S)):
+            set_nav_state("TAG_SIDE_SEARCH")
+            with state_lock:
+                state["delivery_status"] = f"SEARCH_TAG_{to_tag}"
+                state["delivery_step"] = (
+                    f"Leg {leg_idx + 1}/{total_legs}: Nudge-searching {turn_side} side for Tag {to_tag}"
+                )
+            pref = turn_side if turn_side in ("L", "R") else None
+            scan_for_tag(
+                to_tag,
+                preferred_dir=pref,
+                search_mode="side_bias" if pref else "oscillate",
+                last_dist=None,
+                back_up_if_close=False,
+            )
 
         # Final visual homing onto to_tag
         with state_lock:
             state["delivery_status"] = f"HOMING_TAG_{to_tag}"
             state["delivery_step"] = f"Leg {leg_idx + 1}/{total_legs}: Docking at {to_name}"
 
-        docked_end = dock_at_tag(to_tag, timeout_s=30.0)
+        docked_end = dock_at_tag(
+            to_tag,
+            timeout_s=45.0,
+            preferred_dir=turn_side if turn_side in ("L", "R") else None,
+        )
         if not docked_end:
             delivery_fail(
                 f"FAILED_DOCK_TAG_{to_tag}",
@@ -2466,6 +2786,9 @@ def execute_delivery():
     with state_lock:
         state["delivery_status"] = f"ARRIVED: {dest_name}"
         state["delivery_step"] = "Ready for medicine pickup" if dest_tag != 0 else "Back at Pharmacy Base"
+        state["delivery_arrived_seq"] = int(state["delivery_arrived_seq"]) + 1
+        state["delivery_arrived_msg"] = f"Reached {dest_name} (Tag {dest_tag})!"
+        state["docked_tag0"] = False
         state["mode"] = "MANUAL"
         state["active_target_tag_id"] = None
     set_nav_state("ARRIVED")
@@ -2522,58 +2845,50 @@ def navigation_worker():
                 time.sleep(0.1)
                 continue
 
-            if mode == "RECORD_PREP":
-                from_tag = s["record_from_tag"] if s["record_from_tag"] is not None else 0
+            if mode == "DOCKING_0":
                 docked = False
                 try:
-                    docked = dock_at_tag(from_tag, timeout_s=35.0)
+                    docked = dock_at_tag(0, timeout_s=35.0)
                 except Exception as exc:
                     traceback.print_exc()
-                    print(f"RECORD_PREP ERROR: {exc}", flush=True)
-                if aborted() or snapshot()["mode"] != "RECORD_PREP":
-                    recorder.cancel()
+                    print(f"DOCKING_0 ERROR: {exc}", flush=True)
+                if aborted() or snapshot()["mode"] != "DOCKING_0":
                     with state_lock:
+                        state["docked_tag0"] = False
                         state["record_phase"] = "IDLE"
                         state["active_target_tag_id"] = None
                         state["mode"] = "MANUAL"
                     set_nav_state("MANUAL_IDLE")
                     time.sleep(0.1)
                     continue
-                if not docked:
-                    # If close enough to start tag even if settle didn't finish cleanly, allow starting
-                    s_chk = snapshot()
-                    vis_chk = s_chk.get("visible_tags", {}).get(from_tag)
-                    if vis_chk and (time.monotonic() - vis_chk["time"] < 1.5) and vis_chk["distance"] <= STOP_DISTANCE_CM + 18.0:
-                        docked = True
                 if not docked:
                     send("x")
                     with state_lock:
+                        state["docked_tag0"] = False
                         state["record_phase"] = "IDLE"
                         state["active_target_tag_id"] = None
                         state["mode"] = "MANUAL"
-                        state["record_note"] = f"FAILED TO DOCK TAG {from_tag} (face tag or use REC HERE)"
-                        state["delivery_status"] = f"FAILED_DOCK_START_TAG_{from_tag}"
-                        state["delivery_step"] = f"Could not dock onto Tag {from_tag}; face tag and retry"
+                        state["record_note"] = "Could not dock Tag 0 — place Tag 0 in frame and retry"
                     set_nav_state("MANUAL_IDLE")
                     time.sleep(0.1)
                     continue
-                l_t, r_t = read_ticks(0.4)
                 s2 = snapshot()
-                start_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
-                vis_from = s2.get("visible_tags", {}).get(from_tag)
-                if vis_from and (time.monotonic() - vis_from["time"] < 1.0):
-                    start_yaw = wrap_angle_180(start_yaw - float(vis_from["bearing"]))
-                recorder.start(from_tag, start_yaw, l_t, r_t)
-                if str(from_tag) not in hospital_map.nodes:
-                    hospital_map.upsert_node(from_tag, f"Tag {from_tag}", is_room=(from_tag != 0), dock_yaw=start_yaw)
+                dock_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
+                vis0 = s2.get("visible_tags", {}).get(0)
+                if vis0 and (time.monotonic() - vis0["time"] < 1.2) and s2["yaw_deg"] is not None:
+                    dock_yaw = wrap_angle_180(dock_yaw - float(vis0["bearing"]))
+                if "0" not in hospital_map.nodes:
+                    hospital_map.upsert_node(0, "Pharmacy Base", is_room=False, dock_yaw=dock_yaw)
                 with state_lock:
-                    state["record_phase"] = "RECORDING"
-                    state["record_started_at"] = time.monotonic()
+                    state["docked_tag0"] = True
+                    state["tag0_dock_yaw"] = dock_yaw
+                    state["last_known_tag_id"] = 0
+                    state["record_phase"] = "IDLE"
                     state["record_note"] = ""
                     state["active_target_tag_id"] = None
                     state["mode"] = "MANUAL"
-                set_nav_state("MANUAL_IDLE")
-                time.sleep(0.08)
+                set_nav_state("ARRIVED", dock_yaw, STOP_DISTANCE_CM)
+                time.sleep(0.1)
                 continue
 
             if mode == "RECORD_DOCKING":
@@ -2633,7 +2948,7 @@ def navigation_worker():
                     s["record_phase"] == "RECORDING"
                     and s["auto_dock_next"]
                     and recorder.active
-                    and (recorder.total_cm >= AUTO_DOCK_MIN_TRAVEL_CM or (now - s["record_started_at"]) >= 1.5)
+                    and (recorder.total_cm >= 10.0 or (now - s["record_started_at"]) >= 1.0)
                 ):
                     candidates = [
                         (tid, vis)
@@ -2646,7 +2961,12 @@ def navigation_worker():
                     if candidates:
                         tid, vis = min(candidates, key=lambda item: item[1]["distance"])
                         stop_all_motion()
-                        recorder.pause()
+                        spot_yaw = (
+                            wrap_angle_180(float(s["yaw_deg"]) - float(vis["bearing"]))
+                            if s["yaw_deg"] is not None
+                            else None
+                        )
+                        recorder.pause(spot_yaw=spot_yaw)
                         time.sleep(0.20)  # allow braking & camera frame blur to settle before docking
                         with state_lock:
                             state["record_target_tag"] = tid
@@ -2698,8 +3018,8 @@ def monitor_worker():
                 send("w1000")
                 watchdog_synced = True
             # Never poll encoders during docking; keep Bridge free for motion commands
-            if mode_now not in ("RECORD_PREP", "RECORD_DOCKING"):
-                poll_interval = 0.6 if (rec_on or mode_now == "DELIVERING") else 2.0
+            if mode_now not in ("DOCKING_0", "RECORD_PREP", "RECORD_DOCKING"):
+                poll_interval = 0.25 if rec_on else (0.6 if mode_now == "DELIVERING" else 2.0)
                 if now - last_encoder_poll >= poll_interval:
                     try:
                         send("e")

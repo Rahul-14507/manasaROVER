@@ -4,6 +4,7 @@ import json
 import math
 import os
 import threading
+import time
 from collections import deque
 
 WHEEL_DIAMETER_CM = 6.5
@@ -12,11 +13,49 @@ CM_PER_TICK = (math.pi * WHEEL_DIAMETER_CM) / ENCODER_PULSES_PER_REV
 
 SEG_MIN_DIST_CM = 25.0
 SEG_MIN_YAW_DEG = 8.0
-SEG_FLUSH_MIN_CM = 3.0
+SEG_FLUSH_MIN_CM = 5.0
+SEG_MERGE_YAW_DEG = 15.0
 
 
 def wrap_angle_180(deg: float) -> float:
     return ((float(deg) + 180.0) % 360.0) - 180.0
+
+
+def simplify_segments(segments: list) -> list:
+    """Merge jittery same-direction micro-segments into clean straight legs."""
+    cleaned = [dict(s) for s in segments if float(s.get("cm", 0.0)) >= SEG_FLUSH_MIN_CM]
+    if not cleaned and segments:
+        cleaned = [dict(s) for s in segments if float(s.get("cm", 0.0)) >= 1.0]
+    if not cleaned:
+        return []
+
+    merged = [cleaned[0]]
+    for seg in cleaned[1:]:
+        prev = merged[-1]
+        cur_dir = int(seg.get("dir", 1))
+        prev_dir = int(prev.get("dir", 1))
+        cur_cm = float(seg.get("cm", 0.0))
+        prev_cm = float(prev.get("cm", 0.0))
+        yaw_diff = wrap_angle_180(float(seg["yaw"]) - float(prev["yaw"]))
+        same_heading = abs(yaw_diff) < SEG_MERGE_YAW_DEG or (
+            min(cur_cm, prev_cm) < 14.0 and abs(yaw_diff) < 24.0
+        )
+        if cur_dir == prev_dir and same_heading:
+            tot_cm = prev_cm + cur_cm
+            prev["cm"] = round(tot_cm, 1)
+            prev["yaw"] = round(wrap_angle_180(float(prev["yaw"]) + yaw_diff * (cur_cm / tot_cm)), 2)
+        else:
+            merged.append(seg)
+    return merged
+
+
+def infer_turn_side(from_yaw: float, to_yaw: float) -> str:
+    diff = wrap_angle_180(to_yaw - from_yaw)
+    if diff > 8.0:
+        return "L"
+    if diff < -8.0:
+        return "R"
+    return "CENTER"
 
 
 class HospitalMap:
@@ -101,9 +140,21 @@ class HospitalMap:
         end_yaw: float,
         segments: list,
         create_reverse: bool = True,
+        spot_yaw=None,
+        turn_side=None,
     ):
         with self.lock:
             ft, tt = int(from_tag), int(to_tag)
+            clean_segs = simplify_segments(segments)
+            spot = wrap_angle_180(end_yaw if spot_yaw is None else spot_yaw)
+            last_seg_yaw = float(clean_segs[-1]["yaw"]) if clean_segs else float(start_yaw)
+            final_turn_deg = wrap_angle_180(spot - last_seg_yaw)
+            net_turn_deg = wrap_angle_180(spot - start_yaw)
+            side = turn_side or (
+                infer_turn_side(last_seg_yaw, spot)
+                if abs(final_turn_deg) > 8.0
+                else infer_turn_side(start_yaw, spot)
+            )
             self.edges = [
                 e for e in self.edges if not (e["from_tag"] == ft and e["to_tag"] == tt)
             ]
@@ -113,8 +164,11 @@ class HospitalMap:
                     "to_tag": tt,
                     "start_yaw": round(wrap_angle_180(start_yaw), 2),
                     "dock_facing_yaw": round(wrap_angle_180(start_yaw), 2),
+                    "spot_yaw": round(spot, 2),
                     "end_yaw": round(wrap_angle_180(end_yaw), 2),
-                    "segments": segments,
+                    "turn_side": side,
+                    "net_turn_deg": round(net_turn_deg, 2),
+                    "segments": clean_segs,
                     "auto_reverse": False,
                 }
             )
@@ -124,6 +178,11 @@ class HospitalMap:
                     for e in self.edges
                 )
                 if not has_manual_reverse:
+                    rev_segs = simplify_segments(self._reverse_segments(clean_segs))
+                    rev_start = wrap_angle_180(end_yaw + 180.0)
+                    rev_spot = wrap_angle_180(start_yaw)
+                    rev_last = float(rev_segs[-1]["yaw"]) if rev_segs else rev_start
+                    rev_turn_deg = wrap_angle_180(rev_spot - rev_last)
                     self.edges = [
                         e for e in self.edges if not (e["from_tag"] == tt and e["to_tag"] == ft)
                     ]
@@ -131,10 +190,13 @@ class HospitalMap:
                         {
                             "from_tag": tt,
                             "to_tag": ft,
-                            "start_yaw": round(wrap_angle_180(end_yaw + 180.0), 2),
+                            "start_yaw": round(rev_start, 2),
                             "dock_facing_yaw": round(wrap_angle_180(end_yaw), 2),
+                            "spot_yaw": round(rev_spot, 2),
                             "end_yaw": round(wrap_angle_180(start_yaw), 2),
-                            "segments": self._reverse_segments(segments),
+                            "turn_side": infer_turn_side(rev_last, rev_spot),
+                            "net_turn_deg": round(rev_turn_deg, 2),
+                            "segments": rev_segs,
                             "auto_reverse": True,
                         }
                     )
@@ -182,6 +244,7 @@ class HospitalMap:
                     "to_tag": e["to_tag"],
                     "segments_count": len(e.get("segments", [])),
                     "total_cm": round(sum(s.get("cm", 0.0) for s in e.get("segments", [])), 1),
+                    "turn_side": e.get("turn_side", "CENTER"),
                     "auto_reverse": e.get("auto_reverse", False),
                 }
                 for e in self.edges
@@ -198,6 +261,7 @@ class PathRecorder:
         self.paused = False
         self.from_tag = None
         self.start_yaw = 0.0
+        self.spot_yaw = None
         self.segments = []
         self.total_cm = 0.0
         self._last_l = None
@@ -206,6 +270,8 @@ class PathRecorder:
         self._seg_cm = 0.0
         self._seg_yaw = 0.0
         self._seg_dir = 1
+        self._last_move_dir = 0
+        self._last_move_time = 0.0
 
     def start(self, from_tag: int, start_yaw: float, left_ticks, right_ticks):
         with self.lock:
@@ -213,6 +279,7 @@ class PathRecorder:
             self.paused = False
             self.from_tag = int(from_tag)
             self.start_yaw = wrap_angle_180(start_yaw)
+            self.spot_yaw = None
             self.segments = []
             self.total_cm = 0.0
             self._last_l = left_ticks
@@ -221,6 +288,8 @@ class PathRecorder:
             self._seg_cm = 0.0
             self._seg_yaw = self.start_yaw
             self._seg_dir = 1
+            self._last_move_dir = 0
+            self._last_move_time = 0.0
 
     def _flush_segment(self, force_yaw: float):
         if self._seg_cm >= SEG_FLUSH_MIN_CM:
@@ -236,15 +305,11 @@ class PathRecorder:
     def update(self, left_ticks, right_ticks, yaw_deg, drive_dir: int):
         """Update with latest encoder ticks, IMU yaw, and drive direction (+1 fwd, -1 rev, 0 spot turn/idle)."""
         with self.lock:
-            if (
-                not self.active
-                or self.paused
-                or left_ticks is None
-                or right_ticks is None
-                or yaw_deg is None
-            ):
+            if not self.active or self.paused or left_ticks is None or right_ticks is None:
                 return
-            yaw = wrap_angle_180(yaw_deg)
+            yaw = wrap_angle_180(yaw_deg) if yaw_deg is not None else (
+                self._last_yaw if self._last_yaw is not None else self.start_yaw
+            )
             self._last_yaw = yaw
 
             if self._last_l is None or self._last_r is None:
@@ -258,7 +323,19 @@ class PathRecorder:
             self._last_l = left_ticks
             self._last_r = right_ticks
 
-            if drive_dir == 0:
+            now = time.monotonic()
+            eff_dir = drive_dir
+            if eff_dir != 0:
+                self._last_move_dir = eff_dir
+                self._last_move_time = now
+            elif (
+                self._last_move_dir != 0
+                and (now - self._last_move_time) <= 0.30
+                and abs(wrap_angle_180(yaw - self._seg_yaw)) < 5.0
+            ):
+                eff_dir = self._last_move_dir
+
+            if eff_dir == 0:
                 if self._seg_cm >= SEG_FLUSH_MIN_CM and abs(wrap_angle_180(yaw - self._seg_yaw)) >= SEG_MIN_YAW_DEG:
                     self._flush_segment(self._seg_yaw)
                     self._seg_yaw = yaw
@@ -270,11 +347,11 @@ class PathRecorder:
             if step_cm <= 0.0:
                 return
 
-            if self._seg_cm > 0.0 and drive_dir != self._seg_dir:
+            if self._seg_cm > 0.0 and eff_dir != self._seg_dir:
                 self._flush_segment(self._seg_yaw)
                 self._seg_yaw = yaw
 
-            self._seg_dir = drive_dir
+            self._seg_dir = eff_dir
             self._seg_cm += step_cm
             self.total_cm += step_cm
 
@@ -283,13 +360,14 @@ class PathRecorder:
                 self._flush_segment(yaw)
                 self._seg_yaw = yaw
 
-    def pause(self):
+    def pause(self, spot_yaw=None):
         """Stop collecting when auto-docking starts while keeping recorded segments."""
         with self.lock:
             if not self.active or self.paused:
                 return
-            if self._last_yaw is not None:
-                self._flush_segment(self._last_yaw)
+            heading = self._last_yaw if self._last_yaw is not None else self.start_yaw
+            self._flush_segment(heading)
+            self.spot_yaw = wrap_angle_180(spot_yaw) if spot_yaw is not None else heading
             self.paused = True
 
     def finish(self, end_yaw: float):
@@ -299,11 +377,14 @@ class PathRecorder:
             if not self.paused:
                 heading = self._last_yaw if self._last_yaw is not None else end_yaw
                 self._flush_segment(heading)
+            clean_segs = simplify_segments(self.segments)
+            spot = self.spot_yaw if self.spot_yaw is not None else wrap_angle_180(end_yaw)
             result = {
                 "from_tag": self.from_tag,
                 "start_yaw": self.start_yaw,
+                "spot_yaw": spot,
                 "end_yaw": wrap_angle_180(end_yaw),
-                "segments": list(self.segments),
+                "segments": clean_segs,
             }
             self.active = False
             self.paused = False
@@ -313,6 +394,7 @@ class PathRecorder:
         with self.lock:
             self.active = False
             self.paused = False
+            self.spot_yaw = None
             self.segments = []
             self.total_cm = 0.0
             self._seg_cm = 0.0

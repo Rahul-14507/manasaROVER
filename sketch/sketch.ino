@@ -77,7 +77,7 @@ static const float DRIVE_RAMP_DOWN_CM = 25.0f;
 // Stop autonomous drive when remaining distance reaches this value.
 static const float DRIVE_STOP_LEAD_CM = 5.0f;
 
-static const uint32_t DRIVE_PROGRESS_WINDOW_MS = 1500;
+static const uint32_t DRIVE_PROGRESS_WINDOW_MS = 2500;
 static const float DRIVE_PROGRESS_MIN_CM = 1.0f;
 static const uint32_t DRIVE_TIMEOUT_MS = 60000;
 static const uint32_t DRIVE_IMU_STALE_MS = 300;
