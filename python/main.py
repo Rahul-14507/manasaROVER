@@ -13,6 +13,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import cv2
@@ -22,31 +23,47 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from navigator import CM_PER_TICK, HospitalMap, PathRecorder, wrap_angle_180
 
 # ------------------------- CONFIG -------------------------
-CAMERA_INDEX = "/dev/video0"
+CAMERA_INDEX = "/dev/video2"
 FRAME_W, FRAME_H = 640, 480
 CAMERA_HFOV_DEG = 65.0
 TAG_SIZE_CM = 15.0
 TARGET_TAG_ID = 0
-STOP_DISTANCE_CM = 45.0
-ALIGN_TOLERANCE_DEG = 4.5
+STOP_DISTANCE_CM = 70.0
+ALIGN_TOLERANCE_DEG = 4.0
+DOCK_DIST_TOL_CM = 5.0
 AUTO_DOCK_MIN_TRAVEL_CM = 15.0
 MAX_DRIVE_STEP_CM = 60.0
 MAX_HARD_TURN_DEG = 45.0
-SHARP_TURN_DEG = 38.0
-BASE_DRIVE_PWM = 140
-MIN_DRIVE_PWM = 115
-STEER_KP = 3.5
-MAX_STEER_PWM = 95
+SHARP_TURN_DEG = 18.0
+BASE_DRIVE_PWM = 150
+MIN_DRIVE_PWM = 150
+MANUAL_FWD_PWM = 150
+MANUAL_TURN_PWM = 255
+STEER_KP = 4.5
+MAX_STEER_PWM = 105
 OBSTACLE_STOP_CM = 35.0
 OBSTACLE_TURN_DEG = 30.0
 TAG_LOST_STOP_S = 1.0
-TAG_FRESH_S = 0.45
+TAG_FRESH_S = 0.65
 TAG_COAST_S = 1.8
 TAG_CLOSE_COAST_S = 0.6
 MANUAL_HEARTBEAT_TIMEOUT_S = 0.55
 CAMERA_PORT = 8080
 STATUS_PRINT_INTERVAL_S = 2.0
 CONSOLE_DIAGNOSTICS = False
+
+# Firmware stop lead (must match DRIVE_STOP_LEAD_CM in the sketch)
+DRIVE_LEAD_CM = 5.0
+CHAIN_LEAD_CM = 30.0
+
+# Replay (teach-and-repeat)
+PIVOT_THRESHOLD_DEG = 10.0
+MAX_TURN_CHUNK_DEG = 80.0
+REPLAY_OBSTACLE_STOP_CM = 45.0
+OBSTACLE_WAIT_TIMEOUT_S = 12.0
+SEG_NO_PROGRESS_S = 5.0
+EARLY_TAG_MAX_CM = 400.0
+FINAL_DONE_TOL_CM = 5.0
 
 MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hospital_map.json")
 
@@ -65,7 +82,6 @@ state = {
     "mode": "MANUAL",  # MANUAL | TAG_FOLLOW | DELIVERING | RECORD_PREP | RECORD_DOCKING
     "mcu_seen": False,
     "imu_ready": False,
-    "relay_on": False,
     "lock_locked": True,
     "telemetry_time": 0.0,
     "distance_cm": None,
@@ -76,6 +92,7 @@ state = {
     "motion_state": None,
     "left_ticks": None,
     "right_ticks": None,
+    "ticks_time": 0.0,
     "left_rpm": None,
     "right_rpm": None,
     "rpm_time": 0.0,
@@ -98,6 +115,7 @@ state = {
     "record_from_tag": None,
     "record_target_tag": None,
     "record_started_at": 0.0,
+    "record_note": "",
     "pending_save_edge": None,
     "delivery_dest_tag": None,
     "delivery_status": "IDLE",
@@ -109,15 +127,20 @@ state = {
 manual_ctrl = {
     "action": "stop",
     "speed": 150,
+    "throttle": 0.0,
+    "steer": 0.0,
+    "last_pwm": (0, 0),
     "dir": 0,  # +1 fwd/arc, -1 rev, 0 spot turn/idle
     "hold_yaw": None,
     "last_time": 0.0,
+    "last_cmd_sent": 0.0,
 }
 
 frame_lock = threading.Lock()
 latest_jpeg = None
 latest_frame = None
 camera_stop = threading.Event()
+app_start_lock = threading.Lock()
 app_started = False
 
 
@@ -136,10 +159,6 @@ def on_evt(line: str):
                 state["imu_ready"] = True
             elif line == "iMPU6500_NOT_FOUND":
                 state["imu_ready"] = False
-            elif line == "iRELAY,ON":
-                state["relay_on"] = True
-            elif line == "iRELAY,OFF":
-                state["relay_on"] = False
             elif parts[0] == "o" and len(parts) >= 7:
                 state["distance_cm"] = float(parts[1])
                 state["yaw_deg"] = float(parts[2])
@@ -151,16 +170,20 @@ def on_evt(line: str):
                     state["imu_ready"] = parts[7].strip() == "1"
                 elif abs(state["yaw_deg"]) > 0.001:
                     state["imu_ready"] = True
-                if len(parts) >= 9:
-                    state["relay_on"] = parts[8].strip() == "1"
+                if len(parts) >= 10:
+                    state["left_ticks"] = int(parts[8])
+                    state["right_ticks"] = int(parts[9])
+                    state["ticks_time"] = now
                 state["telemetry_time"] = now
             elif parts[0].startswith("e"):
                 if parts[0] == "e" and len(parts) >= 3:
                     state["left_ticks"] = int(parts[1])
                     state["right_ticks"] = int(parts[2])
+                    state["ticks_time"] = now
                 elif len(parts[0]) > 1 and len(parts) >= 2:
                     state["left_ticks"] = int(parts[0][1:])
                     state["right_ticks"] = int(parts[1])
+                    state["ticks_time"] = now
             elif parts[0].startswith("w"):
                 if parts[0] == "w" and len(parts) >= 3:
                     state["left_rpm"] = float(parts[1])
@@ -178,13 +201,14 @@ def on_evt(line: str):
                     state["yaw_deg"],
                     manual_ctrl["dir"],
                 )
-    except (ValueError, IndexError):
+    except (ValueError, IndexError, TypeError):
         pass
 
     if not line.startswith("o,"):
         print("MCU:", line, flush=True)
     if line.startswith(("t", "d", "z", "k", "ERROR")):
-        command_events.put(line)
+        if command_events.qsize() < 200:
+            command_events.put(line)
 
 
 Bridge.provide("evt", on_evt)
@@ -192,7 +216,25 @@ Bridge.provide("evt", on_evt)
 
 def send(cmd: str):
     with bridge_lock:
-        Bridge.call("cmd", cmd)
+        try:
+            Bridge.call("cmd", cmd)
+        except Exception as exc:
+            print(f"BRIDGE ERROR ({cmd}): {exc}", flush=True)
+
+
+_last_dg_time = 0.0
+_last_dg_yaw = None
+
+
+def send_guided_drive(rem_cm: float, target_yaw: float, motion_state, force: bool = False):
+    """Rate-limit dG updates so we never flood Arduino_RouterBridge."""
+    global _last_dg_time, _last_dg_yaw
+    now = time.monotonic()
+    yaw_changed = _last_dg_yaw is None or abs(wrap_angle_180(target_yaw - _last_dg_yaw)) >= 2.0
+    if force or motion_state != 2 or yaw_changed or (now - _last_dg_time) >= 0.25:
+        send(f"dG{rem_cm:.1f},{target_yaw:.2f}")
+        _last_dg_time = now
+        _last_dg_yaw = target_yaw
 
 
 def clear_command_events():
@@ -204,8 +246,16 @@ def clear_command_events():
 
 
 def snapshot():
+    """Copy of state. Nested dicts are copied too so other threads can't change them mid-iteration."""
     with state_lock:
-        return dict(state)
+        d = dict(state)
+        d["visible_tags"] = dict(state["visible_tags"])
+        d["tag_streaks"] = dict(state["tag_streaks"])
+        return d
+
+
+def aborted():
+    return delivery_abort.is_set() or camera_stop.is_set()
 
 
 def status_payload():
@@ -277,37 +327,75 @@ params = cv2.aruco.DetectorParameters()
 detector = cv2.aruco.ArucoDetector(dictionary, params)
 
 
+def _try_open_camera():
+    candidates = []
+    for item in (CAMERA_INDEX, 0, "/dev/video0", 2, "/dev/video2", 1, "/dev/video1"):
+        if item not in candidates:
+            candidates.append(item)
+    for cand in candidates:
+        attempts = [(cand, cv2.CAP_V4L2), (cand, cv2.CAP_ANY)]
+        if isinstance(cand, str) and cand.startswith("/dev/video"):
+            suffix = cand[len("/dev/video"):]
+            if suffix.isdigit():
+                attempts.insert(1, (int(suffix), cv2.CAP_V4L2))
+        for src, api in attempts:
+            cap = cv2.VideoCapture(src, api)
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                continue
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            ok, frame = cap.read()
+            if ok and frame is not None:
+                return cap, src
+            cap.release()
+    return None, None
+
+
 def camera_worker():
     global latest_jpeg, latest_frame
     cap = None
+    fail_reads = 0
     while not camera_stop.is_set():
         if cap is None or not cap.isOpened():
             if cap is not None:
                 cap.release()
-            cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_V4L2)
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_W)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_H)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            if not cap.isOpened():
+                cap = None
+            cap, opened_src = _try_open_camera()
+            if cap is None:
                 with state_lock:
                     state["camera_ok"] = False
-                print(f"CAMERA: cannot open {CAMERA_INDEX}; retrying", flush=True)
+                print(f"CAMERA: cannot open {CAMERA_INDEX} or fallback video devices; retrying", flush=True)
                 time.sleep(2)
                 continue
+            fail_reads = 0
             print(
-                f"CAMERA: opened {CAMERA_INDEX} at {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}",
+                f"CAMERA: opened {opened_src} at {int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}",
                 flush=True,
             )
 
         ok, frame = cap.read()
         if not ok or frame is None:
+            fail_reads += 1
             with state_lock:
                 state["camera_ok"] = False
+            if fail_reads >= 5:
+                print("CAMERA: frame capture lost; reopening camera", flush=True)
+                cap.release()
+                cap = None
+                fail_reads = 0
             time.sleep(0.1)
             continue
+        fail_reads = 0
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = detector.detectMarkers(gray)
+        try:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            corners, ids, _ = detector.detectMarkers(gray)
+        except cv2.error:
+            time.sleep(0.05)
+            continue
         now = time.monotonic()
 
         with state_lock:
@@ -334,6 +422,7 @@ def camera_worker():
                     "id": tid,
                     "bearing": bearing,
                     "distance": distance,
+                    "side_px": side,
                     "target_yaw": target_yaw,
                     "time": now,
                 }
@@ -351,7 +440,9 @@ def camera_worker():
                 state["tag_streaks"][tid] = state["tag_streaks"].get(tid, 0) + 1
             for old_tid in list(state["tag_streaks"].keys()):
                 if old_tid not in detections:
-                    state["tag_streaks"][old_tid] = 0
+                    prev_vis = state["visible_tags"].get(old_tid)
+                    if not prev_vis or (now - prev_vis["time"]) > 0.8:
+                        state["tag_streaks"][old_tid] = 0
             if chosen is not None:
                 state["tag_id"] = chosen["id"]
                 state["tag_bearing"] = chosen["bearing"]
@@ -410,6 +501,7 @@ def camera_worker():
         with state_lock:
             state["camera_ok"] = True
             state["camera_time"] = now
+        time.sleep(0.02)
     if cap is not None:
         cap.release()
 
@@ -420,11 +512,15 @@ def stop_all_motion():
         manual_ctrl["action"] = "stop"
         manual_ctrl["dir"] = 0
         manual_ctrl["hold_yaw"] = None
+        manual_ctrl["last_pwm"] = (0, 0)
+        manual_ctrl["last_cmd_sent"] = 0.0
     send("x")
 
 
-def handle_manual_action(action: str, speed: int = 150):
+def handle_manual_action(action: str, speed: int = 150, throttle: float = 0.0, steer: float = 0.0):
     speed = max(100, min(255, int(speed)))
+    throttle = max(-1.0, min(1.0, float(throttle)))
+    steer = max(-1.0, min(1.0, float(steer)))
     with state_lock:
         if state["mode"] in ("DELIVERING", "RECORD_PREP", "RECORD_DOCKING"):
             return False, "Manual controls locked during autonomous navigation"
@@ -435,79 +531,173 @@ def handle_manual_action(action: str, speed: int = 150):
         yaw_deg = state["yaw_deg"]
 
     now = time.monotonic()
+    cmd_to_send = None
+    guided_args = None
+    nudge_dir = None
+    nav_update = None
+    ok_resp, msg_resp = True, action
+
     with manual_lock:
         prev_action = manual_ctrl["action"]
+        prev_speed = manual_ctrl["speed"]
+        prev_pwm = manual_ctrl["last_pwm"]
+        prev_dir = manual_ctrl["dir"]
         manual_ctrl["action"] = action
         manual_ctrl["speed"] = speed
+        manual_ctrl["throttle"] = throttle
+        manual_ctrl["steer"] = steer
         manual_ctrl["last_time"] = now
 
         if action == "stop":
             manual_ctrl["dir"] = 0
             manual_ctrl["hold_yaw"] = None
-            send("x")
-            set_nav_state("MANUAL_IDLE")
-            return True, "Stopped"
-
-        if action == "fwd":
-            manual_ctrl["dir"] = 1
-            if imu_ready and yaw_deg is not None:
-                if prev_action != "fwd" or manual_ctrl["hold_yaw"] is None:
-                    manual_ctrl["hold_yaw"] = float(yaw_deg)
-                hold = manual_ctrl["hold_yaw"]
-                send(f"dG400.0,{hold:.2f}")
-                set_nav_state("MANUAL_IMU_FWD", hold)
+            manual_ctrl["last_pwm"] = (0, 0)
+            manual_ctrl["last_cmd_sent"] = 0.0
+            if prev_action != "stop":
+                cmd_to_send = "x"
+            nav_update = ("MANUAL_IDLE", None)
+            msg_resp = "Stopped"
+        elif action == "stick":
+            if abs(throttle) < 0.12 and abs(steer) < 0.12:
+                manual_ctrl["action"] = "stop"
+                manual_ctrl["dir"] = 0
+                manual_ctrl["hold_yaw"] = None
+                manual_ctrl["last_pwm"] = (0, 0)
+                manual_ctrl["last_cmd_sent"] = 0.0
+                if prev_action != "stop":
+                    cmd_to_send = "x"
+                nav_update = ("MANUAL_IDLE", None)
+                msg_resp = "Stick centered"
+            elif throttle >= 0.12 and abs(steer) < 0.15:
+                manual_ctrl["hold_yaw"] = None
+                manual_ctrl["dir"] = 1
+                fwd_pwm = speed if speed != 150 else MANUAL_FWD_PWM
+                l_pwm, r_pwm = fwd_pwm, fwd_pwm
+                if (
+                    (l_pwm, r_pwm) != prev_pwm
+                    or prev_action != "stick"
+                    or prev_dir != 1
+                    or (now - manual_ctrl["last_cmd_sent"]) >= 0.16
+                ):
+                    manual_ctrl["last_pwm"] = (l_pwm, r_pwm)
+                    manual_ctrl["last_cmd_sent"] = now
+                    cmd_to_send = f"c{l_pwm},{r_pwm}"
+                nav_update = ("MANUAL_PWM_FWD", None)
+                msg_resp = f"Stick Fwd {l_pwm},{r_pwm}"
+            elif throttle <= -0.12 and abs(steer) < 0.15:
+                manual_ctrl["hold_yaw"] = None
+                manual_ctrl["dir"] = -1
+                rev_pwm = speed if speed != 150 else MANUAL_FWD_PWM
+                l_pwm, r_pwm = -rev_pwm, -rev_pwm
+                if (
+                    (l_pwm, r_pwm) != prev_pwm
+                    or prev_action != "stick"
+                    or prev_dir != -1
+                    or (now - manual_ctrl["last_cmd_sent"]) >= 0.16
+                ):
+                    manual_ctrl["last_pwm"] = (l_pwm, r_pwm)
+                    manual_ctrl["last_cmd_sent"] = now
+                    cmd_to_send = f"c{l_pwm},{r_pwm}"
+                nav_update = ("MANUAL_REV", None)
+                msg_resp = f"Stick Rev {l_pwm},{r_pwm}"
+            elif abs(throttle) < 0.35 and abs(steer) >= 0.15:
+                manual_ctrl["hold_yaw"] = None
+                manual_ctrl["dir"] = 0
+                l_pwm, r_pwm = (MANUAL_TURN_PWM, -MANUAL_TURN_PWM) if steer > 0 else (-MANUAL_TURN_PWM, MANUAL_TURN_PWM)
+                if (
+                    (l_pwm, r_pwm) != prev_pwm
+                    or prev_action != "stick"
+                    or (now - manual_ctrl["last_cmd_sent"]) >= 0.16
+                ):
+                    manual_ctrl["last_pwm"] = (l_pwm, r_pwm)
+                    manual_ctrl["last_cmd_sent"] = now
+                    cmd_to_send = f"c{l_pwm},{r_pwm}"
+                nav_update = ("MANUAL_SPOT_R" if steer > 0 else "MANUAL_SPOT_L", None)
+                msg_resp = f"Stick Spin {l_pwm},{r_pwm}"
             else:
                 manual_ctrl["hold_yaw"] = None
-                send(f"c{speed},{speed}")
-                set_nav_state("MANUAL_PWM_FWD")
-            return True, "Forward"
-
-        manual_ctrl["hold_yaw"] = None
-        if action == "rev":
-            manual_ctrl["dir"] = -1
-            send(f"c-{speed},-{speed}")
-            set_nav_state("MANUAL_REV")
-        elif action == "arc_l":
-            manual_ctrl["dir"] = 1
-            inner = max(85, int(speed * 0.50))
-            outer = min(230, int(speed * 1.15))
-            send(f"c{inner},{outer}")
-            set_nav_state("MANUAL_ARC_L")
-        elif action == "arc_r":
-            manual_ctrl["dir"] = 1
-            inner = max(85, int(speed * 0.50))
-            outer = min(230, int(speed * 1.15))
-            send(f"c{outer},{inner}")
-            set_nav_state("MANUAL_ARC_R")
-        elif action == "left":
-            manual_ctrl["dir"] = 0
-            tp = max(220, min(255, speed + 70))
-            send(f"c-{tp},{tp}")
-            set_nav_state("MANUAL_SPOT_L")
-        elif action == "right":
-            manual_ctrl["dir"] = 0
-            tp = max(220, min(255, speed + 70))
-            send(f"c{tp},-{tp}")
-            set_nav_state("MANUAL_SPOT_R")
-        elif action == "nudge_l":
-            manual_ctrl["dir"] = 0
-            manual_ctrl["action"] = "stop"
-            set_nav_state("MANUAL_NUDGE_L")
-            threading.Thread(
-                target=lambda: do_turn("L", 15.0, max_deg=20.0, abort_if_tag_lost=False),
-                daemon=True,
-            ).start()
-        elif action == "nudge_r":
-            manual_ctrl["dir"] = 0
-            manual_ctrl["action"] = "stop"
-            set_nav_state("MANUAL_NUDGE_R")
-            threading.Thread(
-                target=lambda: do_turn("R", 15.0, max_deg=20.0, abort_if_tag_lost=False),
-                daemon=True,
-            ).start()
+                manual_ctrl["dir"] = 1 if throttle >= 0 else -1
+                inner = 80
+                outer = MANUAL_TURN_PWM
+                if throttle >= 0:
+                    l_pwm, r_pwm = (outer, inner) if steer > 0 else (inner, outer)
+                else:
+                    l_pwm, r_pwm = (-inner, -outer) if steer > 0 else (-outer, -inner)
+                if (
+                    (l_pwm, r_pwm) != prev_pwm
+                    or prev_action != "stick"
+                    or (now - manual_ctrl["last_cmd_sent"]) >= 0.16
+                ):
+                    manual_ctrl["last_pwm"] = (l_pwm, r_pwm)
+                    manual_ctrl["last_cmd_sent"] = now
+                    cmd_to_send = f"c{l_pwm},{r_pwm}"
+                nav_update = ("MANUAL_STICK", None)
+                msg_resp = f"Stick {l_pwm},{r_pwm}"
         else:
-            return False, f"Unknown manual action: {action}"
-    return True, action
+            if (
+                prev_action == action
+                and prev_speed == speed
+                and action in ("fwd", "rev", "arc_l", "arc_r", "left", "right")
+                and (now - manual_ctrl["last_cmd_sent"]) < 0.16
+            ):
+                return True, action
+
+            manual_ctrl["last_cmd_sent"] = now
+            manual_ctrl["hold_yaw"] = None
+            if action == "fwd":
+                manual_ctrl["dir"] = 1
+                fwd_pwm = speed if speed != 150 else MANUAL_FWD_PWM
+                cmd_to_send = f"c{fwd_pwm},{fwd_pwm}"
+                nav_update = ("MANUAL_PWM_FWD", None)
+                msg_resp = "Forward"
+            else:
+                if action == "rev":
+                    manual_ctrl["dir"] = -1
+                    rev_pwm = speed if speed != 150 else MANUAL_FWD_PWM
+                    cmd_to_send = f"c-{rev_pwm},-{rev_pwm}"
+                    nav_update = ("MANUAL_REV", None)
+                elif action == "arc_l":
+                    manual_ctrl["dir"] = 1
+                    cmd_to_send = f"c80,{MANUAL_TURN_PWM}"
+                    nav_update = ("MANUAL_ARC_L", None)
+                elif action == "arc_r":
+                    manual_ctrl["dir"] = 1
+                    cmd_to_send = f"c{MANUAL_TURN_PWM},80"
+                    nav_update = ("MANUAL_ARC_R", None)
+                elif action == "left":
+                    manual_ctrl["dir"] = 0
+                    cmd_to_send = f"c-{MANUAL_TURN_PWM},{MANUAL_TURN_PWM}"
+                    nav_update = ("MANUAL_SPOT_L", None)
+                elif action == "right":
+                    manual_ctrl["dir"] = 0
+                    cmd_to_send = f"c{MANUAL_TURN_PWM},-{MANUAL_TURN_PWM}"
+                    nav_update = ("MANUAL_SPOT_R", None)
+                elif action == "nudge_l":
+                    manual_ctrl["dir"] = 0
+                    manual_ctrl["action"] = "stop"
+                    nav_update = ("MANUAL_NUDGE_L", None)
+                    nudge_dir = "L"
+                elif action == "nudge_r":
+                    manual_ctrl["dir"] = 0
+                    manual_ctrl["action"] = "stop"
+                    nav_update = ("MANUAL_NUDGE_R", None)
+                    nudge_dir = "R"
+                else:
+                    ok_resp, msg_resp = False, f"Unknown manual action: {action}"
+
+    # Release manual_lock BEFORE doing Bridge I/O so stop_all_motion/emergency stop never stalls on manual_lock
+    if nav_update is not None:
+        set_nav_state(nav_update[0], nav_update[1])
+    if guided_args is not None:
+        send_guided_drive(guided_args[0], guided_args[1], None, force=True)
+    elif cmd_to_send is not None:
+        send(cmd_to_send)
+    elif nudge_dir is not None:
+        threading.Thread(
+            target=lambda d=nudge_dir: do_turn(d, 15.0, max_deg=20.0, abort_if_tag_lost=False, check_abort=False),
+            daemon=True,
+        ).start()
+    return ok_resp, msg_resp
 
 
 # ------------------------- HTTP DASHBOARD + API -------------------------
@@ -515,272 +705,477 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ROVER IIIT-B — Hospital Delivery &amp; Mapping</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>ROVER IIIT-B // RC Controller</title>
   <style>
     :root {
-      --bg: #0d1117;
-      --card: #161b22;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --ok: #2ea043;
-      --warn: #d29922;
-      --bad: #f85149;
-      --accent: #58a6ff;
+      --bg: #111315;
+      --chassis: #181a1d;
+      --panel: #202328;
+      --well: #131518;
+      --border: #323740;
+      --text: #eef1f4;
+      --muted: #939ba6;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --cyan: #0ea5e9;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      padding: 14px;
-      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      padding: 10px 12px;
+      font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
       background: var(--bg);
       color: var(--text);
     }
-    header {
+    .topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
-      flex-wrap: wrap;
       gap: 8px;
-    }
-    h1 { margin: 0; font-size: 1.15rem; }
-    .pill {
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 0.78rem;
-      font-weight: 600;
-      background: var(--card);
-      border: 1px solid var(--border);
-    }
-    .ok { color: #3fb950; border-color: var(--ok); }
-    .warn { color: #e3b341; border-color: var(--warn); }
-    .bad { color: #ff7b72; border-color: var(--bad); }
-    .layout {
-      display: grid;
-      grid-template-columns: minmax(300px, 560px) 1fr;
-      gap: 14px;
-      align-items: start;
-    }
-    @media (max-width: 980px) {
-      .layout { grid-template-columns: 1fr; }
-    }
-    .col { display: flex; flex-direction: column; gap: 12px; }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 12px;
-    }
-    .card {
-      background: var(--card);
+      flex-wrap: wrap;
+      background: var(--chassis);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 12px 14px;
+      padding: 8px 14px;
+      margin-bottom: 10px;
     }
-    .video-wrap img {
-      width: 100%;
-      height: auto;
-      display: block;
-      border-radius: 6px;
-      background: #000;
-    }
-    h2 {
-      margin: 0 0 8px 0;
-      font-size: 0.85rem;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--accent);
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
-    td { padding: 3px 0; border-bottom: 1px solid #21262d; }
-    td:first-child { color: var(--muted); }
-    td:last-child { text-align: right; font-family: ui-monospace, Consolas, monospace; font-weight: 600; }
-    tr:last-child td { border-bottom: none; }
-    .btn-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
-    button {
-      background: #21262d;
+    .brand {
+      font-weight: 800;
+      font-size: 1rem;
+      letter-spacing: 0.06em;
       color: var(--text);
-      border: 1px solid var(--border);
+    }
+    .brand span { color: var(--warn); }
+    .pills { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 10px;
       border-radius: 6px;
-      padding: 7px 10px;
-      font-size: 0.82rem;
-      font-weight: 600;
+      font-size: 0.74rem;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      background: var(--well);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill .led {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #4b5563;
+    }
+    .pill.ok { color: #86efac; border-color: #166534; }
+    .pill.ok .led { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+    .pill.warn { color: #fde68a; border-color: #92400e; }
+    .pill.warn .led { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+    .pill.bad { color: #fca5a5; border-color: #991b1b; }
+    .pill.bad .led { background: var(--bad); box-shadow: 0 0 6px var(--bad); }
+
+    /* 3-Column RC Controller Deck */
+    .deck {
+      display: grid;
+      grid-template-columns: 270px minmax(360px, 1fr) 270px;
+      gap: 10px;
+      align-items: stretch;
+    }
+    @media (max-width: 1120px) {
+      .deck { grid-template-columns: 1fr; }
+    }
+    .wing {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .panel {
+      background: var(--chassis);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .panel-title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin: 0 0 8px 0;
+      font-size: 0.75rem;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--cyan);
+    }
+
+    /* Tactile 3D Hardware Buttons */
+    button {
+      position: relative;
+      background: linear-gradient(180deg, #2b3038 0%, #20242a 100%);
+      color: var(--text);
+      border: 1px solid #3f4652;
+      border-radius: 7px;
+      padding: 8px 12px;
+      font-size: 0.8rem;
+      font-weight: 700;
       cursor: pointer;
       user-select: none;
+      box-shadow: 0 3px 0 #0a0b0d;
+      transition: transform 0.06s ease, box-shadow 0.06s ease, border-color 0.12s ease, background 0.12s ease;
     }
-    button:hover { background: #30363d; }
-    button.primary { background: #1f6feb; border-color: #388bfd; }
-    button.primary:hover { background: #388bfd; }
-    button.good { background: #238636; border-color: #2ea043; }
-    button.good:hover { background: #2ea043; }
-    button.danger { background: #da3633; border-color: #f85149; }
-    button.danger:hover { background: #f85149; }
-    button.warnbtn { background: #9e6a03; border-color: #d29922; }
-    .dpad {
+    button:hover:not(:disabled) { background: linear-gradient(180deg, #353b45 0%, #262a32 100%); border-color: #5a6475; }
+    button:active:not(:disabled), button.clicked {
+      transform: translateY(2px);
+      box-shadow: 0 1px 0 #0a0b0d;
+    }
+    button.clicked {
+      outline: 2px solid #ffffff;
+      outline-offset: 1px;
+      filter: brightness(1.3);
+    }
+    button.is-active {
+      border-color: var(--cyan);
+      box-shadow: 0 3px 0 #0a0b0d, 0 0 10px rgba(14, 165, 233, 0.35);
+      background: linear-gradient(180deg, #0c4a6e 0%, #082f49 100%);
+      color: #e0f2fe;
+    }
+    button.btn-go {
+      background: linear-gradient(180deg, #16a34a 0%, #15803d 100%);
+      border-color: #4ade80;
+      color: #fff;
+    }
+    button.btn-go:hover:not(:disabled) { background: linear-gradient(180deg, #22c55e 0%, #16a34a 100%); }
+    button.btn-amber {
+      background: linear-gradient(180deg, #d97706 0%, #b45309 100%);
+      border-color: #fbbf24;
+      color: #fff;
+    }
+    button.btn-amber:hover:not(:disabled) { background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%); }
+    button.btn-blue {
+      background: linear-gradient(180deg, #0284c7 0%, #0369a1 100%);
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    button.btn-stop {
+      background: linear-gradient(180deg, #dc2626 0%, #991b1b 100%);
+      border-color: #f87171;
+      color: #fff;
+      font-size: 0.9rem;
+      letter-spacing: 0.06em;
+    }
+    button.btn-stop:hover:not(:disabled) { background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%); }
+    button:disabled { opacity: 0.35; cursor: not-allowed; }
+
+    /* Dual Joysticks */
+    .stick-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 12px;
+    }
+    .stick-well {
+      position: relative;
+      width: 176px;
+      height: 176px;
+      border-radius: 50%;
+      background: radial-gradient(circle at center, #1b1e24 0%, #101215 75%, #0a0b0d 100%);
+      border: 2px solid #373d47;
+      box-shadow: inset 0 4px 14px rgba(0, 0, 0, 0.85);
+      touch-action: none;
+      cursor: grab;
+      margin: 6px 0;
+    }
+    .stick-well.locked {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+    .stick-cross-h, .stick-cross-v {
+      position: absolute;
+      background: #2b303a;
+      pointer-events: none;
+    }
+    .stick-cross-h { left: 14px; right: 14px; top: 50%; height: 1px; }
+    .stick-cross-v { top: 14px; bottom: 14px; left: 50%; width: 1px; }
+    .stick-axis-lbl {
+      position: absolute;
+      font-size: 0.65rem;
+      font-weight: 800;
+      color: #6b7280;
+      pointer-events: none;
+      letter-spacing: 0.05em;
+    }
+    .stick-knob {
+      position: absolute;
+      width: 56px;
+      height: 56px;
+      left: 50%;
+      top: 50%;
+      margin-left: -28px;
+      margin-top: -28px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #4b5563 0%, #272c35 55%, #16181d 100%);
+      border: 2px solid #6b7280;
+      box-shadow: 0 5px 10px rgba(0, 0, 0, 0.75);
+      pointer-events: none;
+      transition: border-color 0.1s ease;
+    }
+    .stick-knob.live {
+      border-color: var(--cyan);
+      box-shadow: 0 5px 12px rgba(0, 0, 0, 0.8), 0 0 12px rgba(14, 165, 233, 0.55);
+    }
+    .stick-readout {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.82rem;
+      font-weight: 700;
+      color: var(--text);
+      margin-top: 2px;
+    }
+
+    /* Center FPV Camera Frame */
+    .fpv-box {
+      position: relative;
+      background: #000;
+      border: 2px solid #2e343d;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    .fpv-box img {
+      width: 100%;
+      max-height: 390px;
+      object-fit: contain;
+      display: block;
+    }
+    .fpv-hud {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      background: rgba(17, 19, 21, 0.82);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.76rem;
+      font-weight: 700;
+      color: #fde68a;
+    }
+
+    /* Telemetry Tables & Inputs */
+    table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    td { padding: 3px 0; border-bottom: 1px solid #262a31; }
+    td:first-child { color: var(--muted); }
+    td:last-child { text-align: right; font-family: ui-monospace, Consolas, monospace; font-weight: 700; }
+    tr:last-child td { border-bottom: none; }
+
+    .ctrl-grid {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 6px;
+      grid-template-columns: repeat(auto-fit, minmax(115px, 1fr));
+      gap: 7px;
       margin-top: 8px;
     }
-    .dpad button { padding: 10px 6px; }
+    .row { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
     input, select {
-      background: #0d1117;
+      background: var(--well);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 6px 8px;
+      padding: 7px 9px;
       font-size: 0.82rem;
+      font-weight: 600;
     }
-    .field-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-top: 6px; }
-    .small { font-size: 0.78rem; color: var(--muted); }
+    .small { font-size: 0.75rem; color: var(--muted); }
+    .banner {
+      background: var(--well);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      margin-top: 8px;
+      font-size: 0.8rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
     .route-item {
       display: flex;
       justify-content: space-between;
       align-items: center;
       padding: 4px 0;
-      border-bottom: 1px solid #21262d;
-      font-size: 0.8rem;
+      border-bottom: 1px solid #262a31;
+      font-size: 0.76rem;
     }
     .route-item:last-child { border-bottom: none; }
+    .sonar-bars {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .sonar-cell {
+      background: var(--well);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 4px;
+      text-align: center;
+    }
+    .sonar-cell .lbl { font-size: 0.66rem; color: var(--muted); text-transform: uppercase; }
+    .sonar-cell .val { font-family: ui-monospace, Consolas, monospace; font-size: 0.86rem; font-weight: 800; margin-top: 2px; }
   </style>
 </head>
 <body>
-  <header>
-    <h1>ROVER IIIT-B &mdash; Hospital Medicine Delivery</h1>
-    <div style="display:flex; gap:6px; flex-wrap:wrap;">
-      <span id="pill-mode" class="pill">MODE: --</span>
-      <span id="pill-nav" class="pill">--</span>
-      <span id="pill-imu" class="pill">IMU: --</span>
-      <span id="pill-relay" class="pill">RELAY: --</span>
-      <span id="pill-cam" class="pill">CAM: --</span>
-      <span id="pill-lock" class="pill">BOX: --</span>
+  <div class="topbar">
+    <div class="brand">ROVER IIIT-B <span>//</span> MED-DELIVERY RC</div>
+    <div class="pills">
+      <span id="pill-mode" class="pill"><span class="led"></span>MODE: --</span>
+      <span id="pill-nav" class="pill"><span class="led"></span>NAV: --</span>
+      <span id="pill-imu" class="pill"><span class="led"></span>IMU: --</span>
+      <span id="pill-cam" class="pill"><span class="led"></span>CAM: --</span>
+      <span id="pill-lock" class="pill"><span class="led"></span>BOX: --</span>
     </div>
-  </header>
+  </div>
 
-  <div class="layout">
-    <div class="col">
-      <div class="card video-wrap">
-        <h2>Camera Feed (/video)</h2>
-        <img src="/video" alt="Rover Camera Stream" />
-      </div>
-
-      <div class="card">
-        <h2>Nurse Dispatch &amp; Medicine Box</h2>
-        <div class="field-row">
-          <select id="deliver_dest" style="flex:1; min-width:140px;"></select>
-          <button class="good" onclick="dispatchDelivery()">Deliver Medicine</button>
-          <button onclick="dispatchReturn()">Return Base (0)</button>
+  <div class="deck">
+    <!-- LEFT WING: THROTTLE JOYSTICK + DRIVE TELEMETRY -->
+    <div class="wing">
+      <div class="panel stick-card">
+        <div class="panel-title" style="width:100%;">
+          <span>Left Stick &bull; Throttle</span>
+          <span id="thr_lock" style="color:var(--warn);"></span>
         </div>
-        <div class="btn-row">
-          <button onclick="setLock(true)">Lock Box (kL)</button>
-          <button class="warnbtn" onclick="setLock(false)">Unlock Box (kU)</button>
-          <button onclick="setMode('MANUAL')">Manual Mode</button>
-          <button onclick="setMode('TAG_FOLLOW')">Tag 0 Follow</button>
-          <button class="danger" onclick="emergencyStop()">STOP (Space)</button>
+        <div class="stick-well" id="joy_left">
+          <div class="stick-cross-h"></div>
+          <div class="stick-cross-v"></div>
+          <span class="stick-axis-lbl" style="top:6px; left:50%; transform:translateX(-50%);">FWD (W)</span>
+          <span class="stick-axis-lbl" style="bottom:6px; left:50%; transform:translateX(-50%);">REV (S)</span>
+          <div class="stick-knob" id="knob_left"></div>
         </div>
-        <div class="small" style="margin-top:8px;">
-          Delivery: <strong id="delivery_status" style="color:var(--text);">IDLE</strong>
-          <span id="delivery_step"></span>
-        </div>
-      </div>
-
-      <div class="card" id="manual_card">
-        <h2>Manual Drive (WASD / Q E / Arrows) <span id="manual_lock_note" class="small" style="color:#e3b341;"></span></h2>
-        <div class="field-row">
-          <span class="small">Speed: <strong id="speed_val">150</strong></span>
+        <div class="stick-readout" id="thr_readout">THR: 0%</div>
+        <div class="row" style="width:100%; margin-top:8px;">
+          <span class="small">MAX PWM <strong id="speed_val" style="color:var(--text);">150</strong></span>
           <input type="range" id="drive_speed" min="110" max="220" value="150"
             oninput="document.getElementById('speed_val').textContent=this.value" style="flex:1;" />
         </div>
-        <div class="dpad" id="manual_dpad">
-          <button class="manual-btn" onmousedown="startHold('arc_l')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('arc_l');event.preventDefault()" ontouchend="stopHold()">Q: Curve L</button>
-          <button class="primary manual-btn" onmousedown="startHold('fwd')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('fwd');event.preventDefault()" ontouchend="stopHold()">W: Fwd (IMU)</button>
-          <button class="manual-btn" onmousedown="startHold('arc_r')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('arc_r');event.preventDefault()" ontouchend="stopHold()">E: Curve R</button>
+      </div>
 
-          <button class="manual-btn" onmousedown="startHold('left')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('left');event.preventDefault()" ontouchend="stopHold()">A: Spin L</button>
-          <button class="danger" onclick="emergencyStop()">STOP</button>
-          <button class="manual-btn" onmousedown="startHold('right')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('right');event.preventDefault()" ontouchend="stopHold()">D: Spin R</button>
-
-          <button class="manual-btn" onclick="sendOnce('nudge_l')">-15&deg; L</button>
-          <button class="manual-btn" onmousedown="startHold('rev')" onmouseup="stopHold()" onmouseleave="stopHold()"
-                  ontouchstart="startHold('rev');event.preventDefault()" ontouchend="stopHold()">S: Reverse</button>
-          <button class="manual-btn" onclick="sendOnce('nudge_r')">+15&deg; R</button>
+      <div class="panel">
+        <div class="panel-title"><span>Ultrasonic Array</span><span id="telemetry_age_s" class="small">--</span></div>
+        <div class="sonar-bars">
+          <div class="sonar-cell"><div class="lbl">Left</div><div class="val" id="left_cm">--</div></div>
+          <div class="sonar-cell"><div class="lbl">Center</div><div class="val" id="center_cm">--</div></div>
+          <div class="sonar-cell"><div class="lbl">Right</div><div class="val" id="right_cm">--</div></div>
         </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>Drive &amp; Encoders</span><span id="motion_state" class="small">--</span></div>
+        <table>
+          <tr><td>Ticks (L / R)</td><td id="ticks">--</td></tr>
+          <tr><td>RPM (L / R)</td><td id="rpm">--</td></tr>
+          <tr><td>MCU Distance</td><td id="distance_cm">--</td></tr>
+          <tr><td>MCU Bridge</td><td id="mcu_seen">--</td></tr>
+        </table>
       </div>
     </div>
 
-    <div class="col">
-      <div class="card">
-        <h2>Map &amp; Record Room Path (Teach-and-Repeat)</h2>
-        <div class="small">
-          Last / Current Tag: <strong id="rec_cur_tag" style="color:var(--accent);">--</strong> |
-          Status: <strong id="rec_status">OFF</strong>
+    <!-- CENTER CONSOLE: FPV CAMERA PREVIEW + TACTILE COMMAND DECK -->
+    <div class="wing">
+      <div class="panel" style="padding:10px;">
+        <div class="panel-title">
+          <span>FPV Camera Feed (/video)</span>
+          <span id="camera_age_s" class="small">--</span>
         </div>
-        <div class="field-row">
-          <input type="number" id="rec_from_tag" placeholder="From Tag ID" style="width:105px;" />
-          <label class="small"><input type="checkbox" id="rec_auto_dock" checked onchange="setAutoDock(this.checked)" /> Auto-dock on next tag</label>
-          <button id="btn_rec_start" class="primary" onclick="startRec()">Dock &amp; Record</button>
-          <button id="btn_rec_cancel" onclick="cancelRec()" style="display:none;">Cancel</button>
+        <div class="fpv-box">
+          <img src="/video" alt="Rover Camera Stream" />
+          <div class="fpv-hud" id="fpv_hud">TAG: -- | -- deg | -- cm</div>
         </div>
-        <div id="rec_save_box" style="display:none; margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
-          <div class="field-row">
-            <input type="number" id="rec_to_tag" placeholder="Dest Tag ID" style="width:105px;" />
-            <input type="text" id="rec_name" placeholder="Name (e.g. Room 101)" style="flex:1; min-width:130px;" />
-            <label class="small"><input type="checkbox" id="rec_is_room" checked /> Room</label>
-            <button class="good" onclick="saveRec()">Save Room &amp; Path</button>
+
+        <div class="ctrl-grid">
+          <button class="btn-stop" id="btn_stop" onclick="ack(this); emergencyStop()">STOP (SPACE)</button>
+          <button id="btn_mode_manual" onclick="ack(this); setMode('MANUAL')">MANUAL</button>
+          <button id="btn_mode_tag" onclick="ack(this); setMode('TAG_FOLLOW')">TAG 0 FOLLOW</button>
+          <button id="btn_lock" onclick="ack(this); setLock(true)">LOCK BOX</button>
+          <button id="btn_unlock" class="btn-amber" onclick="ack(this); setLock(false)">UNLOCK BOX</button>
+        </div>
+
+        <div class="banner">
+          <div>
+            <span class="small">DISPATCH:</span>
+            <strong id="delivery_status">IDLE</strong>
+            <span class="small" id="delivery_step"></span>
           </div>
-          <div class="small" style="margin-top:4px;" id="rec_live_stats">Segments: 0 | Distance: 0.0 cm</div>
+          <div class="row" style="margin-top:0;">
+            <select id="deliver_dest" style="min-width:145px;"></select>
+            <button class="btn-go" onclick="ack(this); dispatchDelivery()">DELIVER</button>
+            <button class="btn-blue" onclick="ack(this); dispatchReturn()">RETURN (0)</button>
+          </div>
         </div>
-        <div style="margin-top:10px; max-height:170px; overflow-y:auto;" id="map_list"></div>
       </div>
 
-      <div class="grid">
-        <div class="card">
-          <h2>Navigation &amp; IMU</h2>
-          <table>
-            <tr><td>Nav State</td><td id="nav_state">--</td></tr>
-            <tr><td>IMU Yaw</td><td id="yaw_deg">--</td></tr>
-            <tr><td>Target Yaw</td><td id="nav_target_yaw">--</td></tr>
-            <tr><td>Yaw Error</td><td id="yaw_error_deg">--</td></tr>
-            <tr><td>Motion State</td><td id="motion_state">--</td></tr>
-            <tr><td>MCU Distance</td><td id="distance_cm">--</td></tr>
-          </table>
+      <div class="panel">
+        <div class="panel-title">
+          <span>Teach &amp; Repeat Route Recorder</span>
+          <span id="rec_cur_tag" class="small" style="color:var(--text);">--</span>
         </div>
-        <div class="card">
-          <h2>AprilTags Visible</h2>
-          <table>
-            <tr><td>Target Tag</td><td id="tag_vis">--</td></tr>
-            <tr><td>Tag ID</td><td id="tag_id">--</td></tr>
-            <tr><td>Bearing</td><td id="tag_bearing">--</td></tr>
-            <tr><td>Distance</td><td id="tag_distance">--</td></tr>
-            <tr><td>All Visible</td><td id="visible_tags">--</td></tr>
-            <tr><td>Tag Age</td><td id="tag_age_s">--</td></tr>
-          </table>
+        <div class="row" style="margin-top:0;">
+          <input type="number" id="rec_from_tag" placeholder="From Tag" style="width:92px;" />
+          <label class="small"><input type="checkbox" id="rec_auto_dock" checked onchange="setAutoDock(this.checked)" /> Auto-dock next tag</label>
+          <button id="btn_rec_start" class="btn-blue" onclick="ack(this); startRec(false)">DOCK &amp; RECORD</button>
+          <button id="btn_rec_here" onclick="ack(this); startRec(true)" title="Start recording immediately from current position">REC HERE</button>
+          <button id="btn_rec_cancel" class="btn-stop" onclick="ack(this); cancelRec()" style="display:none;">CANCEL REC</button>
+          <span class="small" style="margin-left:auto;">Status: <strong id="rec_status">OFF</strong></span>
         </div>
-        <div class="card">
-          <h2>Ultrasonics</h2>
-          <table>
-            <tr><td>Left</td><td id="left_cm">--</td></tr>
-            <tr><td>Center</td><td id="center_cm">--</td></tr>
-            <tr><td>Right</td><td id="right_cm">--</td></tr>
-            <tr><td>Telemetry Age</td><td id="telemetry_age_s">--</td></tr>
-          </table>
+        <div id="rec_save_box" style="margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+          <div class="row" style="margin-top:0;">
+            <input type="number" id="rec_to_tag" placeholder="Dest Tag ID" style="width:98px;" />
+            <input type="text" id="rec_name" placeholder="Room Name (e.g. Room 101)" style="flex:1; min-width:130px;" />
+            <label class="small"><input type="checkbox" id="rec_is_room" checked /> Room</label>
+            <button id="btn_rec_save" class="btn-go" onclick="ack(this); saveRec()">SAVE ROOM &amp; PATH</button>
+          </div>
+          <div class="small" style="margin-top:4px;" id="rec_live_stats">Click Dock &amp; Record to start tracing a route.</div>
         </div>
-        <div class="card">
-          <h2>Encoders &amp; System</h2>
-          <table>
-            <tr><td>Ticks (L / R)</td><td id="ticks">--</td></tr>
-            <tr><td>RPM (L / R)</td><td id="rpm">--</td></tr>
-            <tr><td>MCU Bridge</td><td id="mcu_seen">--</td></tr>
-            <tr><td>Camera Age</td><td id="camera_age_s">--</td></tr>
-            <tr><td>Last Event</td><td id="last_event">--</td></tr>
-          </table>
+        <div style="margin-top:8px; max-height:125px; overflow-y:auto;" id="map_list"></div>
+      </div>
+    </div>
+
+    <!-- RIGHT WING: STEERING JOYSTICK + IMU / TAG TELEMETRY -->
+    <div class="wing">
+      <div class="panel stick-card">
+        <div class="panel-title" style="width:100%;">
+          <span>Right Stick &bull; Steering</span>
+          <span id="str_lock" style="color:var(--warn);"></span>
         </div>
+        <div class="stick-well" id="joy_right">
+          <div class="stick-cross-h"></div>
+          <div class="stick-cross-v"></div>
+          <span class="stick-axis-lbl" style="left:8px; top:50%; transform:translateY(-50%);">LEFT (A)</span>
+          <span class="stick-axis-lbl" style="right:8px; top:50%; transform:translateY(-50%);">RIGHT (D)</span>
+          <div class="stick-knob" id="knob_right"></div>
+        </div>
+        <div class="stick-readout" id="str_readout">STR: 0%</div>
+        <div class="row" style="width:100%; justify-content:center;">
+          <button class="manual-btn" style="flex:1;" onclick="ack(this); sendOnce('nudge_l')">-15&deg; TRIM L</button>
+          <button class="manual-btn" style="flex:1;" onclick="ack(this); sendOnce('nudge_r')">+15&deg; TRIM R</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>IMU Heading</span><span id="nav_state" class="small">--</span></div>
+        <table>
+          <tr><td>IMU Yaw</td><td id="yaw_deg">--</td></tr>
+          <tr><td>Target Yaw</td><td id="nav_target_yaw">--</td></tr>
+          <tr><td>Yaw Error</td><td id="yaw_error_deg">--</td></tr>
+        </table>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>AprilTag Tracker</span><span id="tag_vis" class="small">--</span></div>
+        <table>
+          <tr><td>Tag ID / Age</td><td><span id="tag_id">--</span> / <span id="tag_age_s">--</span></td></tr>
+          <tr><td>Bearing</td><td id="tag_bearing">--</td></tr>
+          <tr><td>Distance</td><td id="tag_distance">--</td></tr>
+          <tr><td>Visible Tags</td><td id="visible_tags">--</td></tr>
+          <tr><td>Last MCU Event</td><td id="last_event">--</td></tr>
+        </table>
       </div>
     </div>
   </div>
@@ -789,32 +1184,143 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const fmt = (v, unit = "", dec = 1) =>
       v === null || v === undefined ? "--" : `${Number(v).toFixed(dec)}${unit}`;
     const fmtSonar = (v) =>
-      v === null || v === undefined ? "--" : (v >= 300 ? ">=300 cm" : `${v} cm`);
+      v === null || v === undefined ? "--" : (v >= 300 ? ">=300" : `${v} cm`);
     const motionLabel = (m) =>
       m === 0 ? "IDLE (0)" : m === 1 ? "TURN (1)" : m === 2 ? "DRIVE (2)" : "--";
 
+    function ack(btn) {
+      if (!btn) return;
+      btn.classList.remove("clicked");
+      void btn.offsetWidth;
+      btn.classList.add("clicked");
+      setTimeout(() => btn.classList.remove("clicked"), 240);
+    }
+
     function setPill(id, text, cls) {
       const el = document.getElementById(id);
-      el.textContent = text;
+      el.innerHTML = `<span class="led"></span>${text}`;
       el.className = "pill " + cls;
     }
 
-    async function postApi(url, body) {
+    async function postApi(url, body, timeoutMs = 1500) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const r = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body || {}),
+          signal: ctrl.signal,
         });
         return await r.json();
       } catch (e) {
         return { ok: false, error: String(e) };
+      } finally {
+        clearTimeout(timer);
       }
     }
 
-    let holdTimer = null;
-    let heldAction = null;
+    // Coalesce manual joystick/key requests so browser HTTP sockets never back up behind /status/stop
+    let manualInFlight = false;
+    let pendingManual = null;
+    async function enqueueManual(payload, immediateStop = false) {
+      if (immediateStop) {
+        pendingManual = null;
+        return postApi("/api/manual", payload, 1500);
+      }
+      if (manualInFlight) {
+        pendingManual = payload;
+        return;
+      }
+      manualInFlight = true;
+      let cur = payload;
+      try {
+        while (cur) {
+          await postApi("/api/manual", cur, 1200);
+          cur = pendingManual;
+          pendingManual = null;
+        }
+      } finally {
+        manualInFlight = false;
+      }
+    }
+
     let manualAllowed = true;
+    const stick = { throttle: 0.0, steer: 0.0 };
+    let stickHeartbeat = null;
+    let lastStickSent = { t: 0, s: 0, ts: 0 };
+
+    function updateStickVisuals() {
+      const maxPx = 56;
+      const kl = document.getElementById("knob_left");
+      const kr = document.getElementById("knob_right");
+      kl.style.transform = `translate(0px, ${-stick.throttle * maxPx}px)`;
+      kr.style.transform = `translate(${stick.steer * maxPx}px, 0px)`;
+      kl.classList.toggle("live", Math.abs(stick.throttle) >= 0.12);
+      kr.classList.toggle("live", Math.abs(stick.steer) >= 0.12);
+      document.getElementById("thr_readout").textContent = `THR: ${Math.round(stick.throttle * 100)}%`;
+      document.getElementById("str_readout").textContent = `STR: ${Math.round(stick.steer * 100)}%`;
+    }
+
+    function pushStick(force = false) {
+      if (!manualAllowed) return;
+      const now = performance.now();
+      const active = Math.abs(stick.throttle) >= 0.12 || Math.abs(stick.steer) >= 0.12;
+      const changed = Math.abs(stick.throttle - lastStickSent.t) >= 0.08 || Math.abs(stick.steer - lastStickSent.s) >= 0.08;
+      if (force || changed || (active && now - lastStickSent.ts >= 200)) {
+        const speed = Number(document.getElementById("drive_speed").value || 150);
+        lastStickSent = { t: stick.throttle, s: stick.steer, ts: now };
+        if (active) {
+          enqueueManual({ action: "stick", speed, throttle: stick.throttle, steer: stick.steer }, false);
+        } else {
+          enqueueManual({ action: "stop", speed }, false);
+        }
+      }
+      if (active && !stickHeartbeat) {
+        stickHeartbeat = setInterval(() => pushStick(false), 200);
+      } else if (!active && stickHeartbeat) {
+        clearInterval(stickHeartbeat);
+        stickHeartbeat = null;
+      }
+    }
+
+    function bindJoystick(wellId, axis) {
+      const well = document.getElementById(wellId);
+      let dragging = false;
+      const setFromPointer = (clientX, clientY, immediate = false) => {
+        if (!manualAllowed) return;
+        const rect = well.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const maxR = rect.width * 0.34;
+        if (axis === "y") {
+          stick.throttle = Math.max(-1, Math.min(1, -(clientY - cy) / maxR));
+        } else {
+          stick.steer = Math.max(-1, Math.min(1, (clientX - cx) / maxR));
+        }
+        updateStickVisuals();
+        pushStick(immediate);
+      };
+      const release = () => {
+        if (!dragging) return;
+        dragging = false;
+        if (axis === "y") stick.throttle = 0;
+        else stick.steer = 0;
+        updateStickVisuals();
+        pushStick(true);
+      };
+      well.addEventListener("pointerdown", (e) => {
+        if (!manualAllowed) return;
+        dragging = true;
+        well.setPointerCapture(e.pointerId);
+        setFromPointer(e.clientX, e.clientY, true);
+      });
+      well.addEventListener("pointermove", (e) => { if (dragging) setFromPointer(e.clientX, e.clientY); });
+      well.addEventListener("pointerup", release);
+      well.addEventListener("pointercancel", release);
+    }
+    bindJoystick("joy_left", "y");
+    bindJoystick("joy_right", "x");
 
     function sendOnce(action) {
       if (!manualAllowed && action !== "stop") return;
@@ -822,49 +1328,44 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       postApi("/api/manual", { action, speed });
     }
 
-    function startHold(action) {
-      if (!manualAllowed) return;
-      if (heldAction === action && holdTimer) return;
-      stopHold(false);
-      heldAction = action;
-      sendOnce(action);
-      holdTimer = setInterval(() => sendOnce(action), 140);
-    }
-
-    function stopHold(sendStop = true) {
-      if (holdTimer) {
-        clearInterval(holdTimer);
-        holdTimer = null;
-      }
-      if (heldAction !== null && sendStop) {
-        postApi("/api/manual", { action: "stop", speed: 150 });
-      }
-      heldAction = null;
-    }
-
     function emergencyStop() {
-      stopHold(false);
-      postApi("/api/mode", { mode: "MANUAL" });
-      postApi("/api/manual", { action: "stop", speed: 150 });
+      pendingManual = null;
+      stick.throttle = 0;
+      stick.steer = 0;
+      keysDown.clear();
+      updateStickVisuals();
+      if (stickHeartbeat) { clearInterval(stickHeartbeat); stickHeartbeat = null; }
+      postApi("/api/mode", { mode: "MANUAL" }, 1500);
+      enqueueManual({ action: "stop", speed: 150 }, true);
     }
 
     function setMode(mode) { postApi("/api/mode", { mode }); }
     function setLock(lock) { postApi("/api/lock", { lock }); }
     function setAutoDock(enabled) { postApi("/api/record/config", { auto_dock_next: enabled }); }
 
-    function dispatchDelivery() {
+    async function dispatchDelivery() {
       const dest = Number(document.getElementById("deliver_dest").value);
       if (Number.isNaN(dest)) return alert("No saved room selected.");
-      postApi("/api/deliver", { dest_tag: dest });
+      const res = await postApi("/api/deliver", { dest_tag: dest });
+      if (!res.ok) {
+        document.getElementById("delivery_status").textContent = "CANNOT START";
+        document.getElementById("delivery_step").textContent = ` — ${res.error || "Unknown error"}`;
+        alert(res.error || "Delivery failed to start");
+      }
+    }
+    async function dispatchReturn() {
+      const res = await postApi("/api/deliver", { dest_tag: 0 });
+      if (!res.ok) {
+        document.getElementById("delivery_status").textContent = "CANNOT START";
+        document.getElementById("delivery_step").textContent = ` — ${res.error || "Unknown error"}`;
+        alert(res.error || "Return failed to start");
+      }
     }
 
-    function dispatchReturn() {
-      postApi("/api/deliver", { dest_tag: 0 });
-    }
-
-    function startRec() {
+    function startRec(skipDock = false) {
       const ft = document.getElementById("rec_from_tag").value;
-      postApi("/api/record/start", ft === "" ? {} : { from_tag: Number(ft) });
+      const body = ft === "" ? { skip_dock: skipDock } : { from_tag: Number(ft), skip_dock: skipDock };
+      postApi("/api/record/start", body);
     }
     function cancelRec() { postApi("/api/record/stop", { save: false }); }
     function saveRec() {
@@ -886,24 +1387,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
-    const keyMap = {
-      w: "fwd", arrowup: "fwd",
-      s: "rev", arrowdown: "rev",
-      a: "left", arrowleft: "left",
-      d: "right", arrowright: "right",
-      q: "arc_l", e: "arc_r",
-    };
+    const keysDown = new Set();
+    function syncKeyboardSticks() {
+      if (!manualAllowed) return;
+      let t = 0, s = 0;
+      if (keysDown.has("w") || keysDown.has("arrowup") || keysDown.has("q") || keysDown.has("e")) t += 1;
+      if (keysDown.has("s") || keysDown.has("arrowdown")) t -= 1;
+      if (keysDown.has("d") || keysDown.has("arrowright") || keysDown.has("e")) s += 1;
+      if (keysDown.has("a") || keysDown.has("arrowleft") || keysDown.has("q")) s -= 1;
+      stick.throttle = Math.max(-1, Math.min(1, t));
+      stick.steer = Math.max(-1, Math.min(1, s));
+      updateStickVisuals();
+      pushStick(true);
+    }
     window.addEventListener("keydown", (ev) => {
       if (["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)) return;
-      if (ev.code === "Space") { ev.preventDefault(); emergencyStop(); return; }
-      const act = keyMap[ev.key.toLowerCase()];
-      if (act && !ev.repeat) { ev.preventDefault(); startHold(act); }
+      if (ev.code === "Space") { ev.preventDefault(); ack(document.getElementById("btn_stop")); emergencyStop(); return; }
+      const k = ev.key.toLowerCase();
+      if (["w", "a", "s", "d", "q", "e", "arrowup", "arrowdown", "arrowleft", "arrowright"].includes(k)) {
+        ev.preventDefault();
+        if (!keysDown.has(k)) { keysDown.add(k); syncKeyboardSticks(); }
+      }
     });
     window.addEventListener("keyup", (ev) => {
-      const act = keyMap[ev.key.toLowerCase()];
-      if (act && heldAction === act) stopHold(true);
+      const k = ev.key.toLowerCase();
+      if (keysDown.delete(k)) syncKeyboardSticks();
     });
-    window.addEventListener("blur", () => stopHold(true));
+    window.addEventListener("blur", () => {
+      if (keysDown.size) { keysDown.clear(); syncKeyboardSticks(); }
+    });
 
     let lastMapSig = "";
     function renderMap(mapData) {
@@ -924,7 +1436,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const edges = mapData.edges || [];
       let html = nodes.map((n) =>
         `<div class="route-item"><span><strong>${n.name}</strong> (Tag ${n.tag_id})${n.is_room ? " [Room]" : ""}</span>` +
-        (n.tag_id !== 0 ? `<button onclick="deleteNode(${n.tag_id})" style="padding:2px 6px;font-size:0.72rem;">Del</button>` : "") +
+        (n.tag_id !== 0 ? `<button onclick="deleteNode(${n.tag_id})" style="padding:2px 7px;font-size:0.7rem;">Del</button>` : "") +
         `</div>`
       ).join("");
       html += edges.map((e) =>
@@ -935,34 +1447,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function poll() {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
       try {
-        const r = await fetch("/status", { cache: "no-store" });
+        const r = await fetch("/status", { cache: "no-store", signal: ctrl.signal });
         const d = await r.json();
 
         setPill("pill-mode", `MODE: ${d.mode}`, d.mode === "DELIVERING" ? "warn" : "ok");
-        const navCls = ["IMU_TRACKING", "ARRIVED", "MANUAL_IDLE"].includes(d.nav_state)
+        const navCls = ["IMU_TRACKING", "ARRIVED", "MANUAL_IDLE", "MANUAL_IMU_FWD", "MANUAL_STICK"].includes(d.nav_state)
           ? "ok" : (d.nav_state === "IMU_COASTING" ? "warn" : "bad");
         setPill("pill-nav", `NAV: ${d.nav_state || "--"}`, navCls);
         setPill("pill-imu", `IMU: ${d.imu_ready ? "READY" : "NOT READY"}`, d.imu_ready ? "ok" : "bad");
-        setPill("pill-relay", `RELAY: ${d.relay_on ? "ON" : "OFF"}`, d.relay_on ? "ok" : "");
         setPill("pill-cam", `CAM: ${d.camera_ok ? "LIVE" : "DOWN"}`, d.camera_ok ? "ok" : "bad");
         setPill("pill-lock", `BOX: ${d.lock_locked ? "LOCKED" : "UNLOCKED"}`, d.lock_locked ? "ok" : "warn");
+
+        document.getElementById("btn_mode_manual").classList.toggle("is-active", d.mode === "MANUAL");
+        document.getElementById("btn_mode_tag").classList.toggle("is-active", d.mode === "TAG_FOLLOW");
+        document.getElementById("btn_lock").classList.toggle("is-active", Boolean(d.lock_locked));
+        document.getElementById("btn_unlock").classList.toggle("is-active", !d.lock_locked);
 
         document.getElementById("delivery_status").textContent = d.delivery_status || "IDLE";
         document.getElementById("delivery_step").textContent = d.delivery_step ? ` — ${d.delivery_step}` : "";
 
         manualAllowed = d.mode === "MANUAL";
-        document.querySelectorAll(".manual-btn").forEach((b) => {
-          b.disabled = !manualAllowed;
-          b.style.opacity = manualAllowed ? "1" : "0.35";
-          b.style.cursor = manualAllowed ? "pointer" : "not-allowed";
-        });
-        document.getElementById("manual_lock_note").textContent = manualAllowed
-          ? "" : `— LOCKED (${d.mode})`;
-        if (!manualAllowed && heldAction !== null) stopHold(false);
+        document.getElementById("joy_left").classList.toggle("locked", !manualAllowed);
+        document.getElementById("joy_right").classList.toggle("locked", !manualAllowed);
+        document.querySelectorAll(".manual-btn").forEach((b) => { b.disabled = !manualAllowed; });
+        const lockTxt = manualAllowed ? "" : `LOCKED (${d.mode})`;
+        document.getElementById("thr_lock").textContent = lockTxt;
+        document.getElementById("str_lock").textContent = lockTxt;
+        if (!manualAllowed && (stick.throttle !== 0 || stick.steer !== 0)) {
+          stick.throttle = 0; stick.steer = 0;
+          updateStickVisuals();
+          if (stickHeartbeat) { clearInterval(stickHeartbeat); stickHeartbeat = null; }
+        }
 
         const curTag = d.tag_fresh ? d.tag_id : d.last_known_tag_id;
-        document.getElementById("rec_cur_tag").textContent = curTag !== null && curTag !== undefined ? `Tag ${curTag}` : "--";
+        document.getElementById("rec_cur_tag").textContent = curTag !== null && curTag !== undefined ? `Last/Cur: Tag ${curTag}` : "--";
         const fromInp = document.getElementById("rec_from_tag");
         const recPhase = d.record_phase || "IDLE";
         const recBusy = recPhase !== "IDLE";
@@ -970,17 +1491,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           fromInp.value = curTag;
         }
         const phaseLabels = {
-          IDLE: "OFF",
-          PRE_DOCKING: `DOCKING TO START TAG ${d.record_from_tag}...`,
+          IDLE: d.record_note || "OFF",
+          PRE_DOCKING: `DOCKING TAG ${d.record_from_tag}...`,
           RECORDING: `RECORDING FROM TAG ${d.recording?.from_tag}`,
           AUTO_DOCKING: `TAG ${d.record_target_tag} SPOTTED — AUTO-DOCKING...`,
-          READY_TO_SAVE: `DOCKED AT TAG ${d.record_target_tag} — ENTER NAME & SAVE`,
+          READY_TO_SAVE: `DOCKED AT TAG ${d.record_target_tag} — SAVE NOW`,
         };
         document.getElementById("rec_status").textContent = phaseLabels[recPhase] || recPhase;
-        document.getElementById("rec_status").style.color = recPhase === "READY_TO_SAVE" ? "#3fb950" : (recBusy ? "#e3b341" : "var(--muted)");
+        document.getElementById("rec_status").style.color = recPhase === "READY_TO_SAVE"
+          ? "#22c55e"
+          : (recBusy ? "#f59e0b" : (d.record_note ? "#ef4444" : "var(--muted)"));
         document.getElementById("btn_rec_start").style.display = recBusy ? "none" : "inline-block";
+        document.getElementById("btn_rec_here").style.display = recBusy ? "none" : "inline-block";
         document.getElementById("btn_rec_cancel").style.display = recBusy ? "inline-block" : "none";
-        document.getElementById("rec_save_box").style.display = ["RECORDING", "AUTO_DOCKING", "READY_TO_SAVE"].includes(recPhase) ? "block" : "none";
+        const canSave = ["RECORDING", "AUTO_DOCKING", "READY_TO_SAVE"].includes(recPhase);
+        document.getElementById("btn_rec_save").disabled = !canSave;
+        document.getElementById("rec_save_box").style.opacity = canSave ? "1" : "0.55";
         if (recBusy) {
           const segCount = d.pending_save_edge ? d.pending_save_edge.segments.length : (d.recording?.segments_count || 0);
           const totCm = d.pending_save_edge
@@ -995,6 +1521,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               toInp.value = d.tag_id;
             }
           }
+        } else {
+          document.getElementById("rec_live_stats").textContent = "Click Dock & Record to start tracing a route.";
         }
         if (d.map) renderMap(d.map);
 
@@ -1012,12 +1540,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.getElementById("tag_distance").textContent = fmt(d.tag_distance, " cm", 1);
         document.getElementById("visible_tags").textContent =
           (d.visible_tags_list || []).map((t) => `#${t.id}(${t.distance}cm)`).join(", ") || "--";
-        document.getElementById("tag_age_s").textContent = fmt(d.tag_age_s, " s", 2);
+        document.getElementById("tag_age_s").textContent = fmt(d.tag_age_s, "s", 2);
+        document.getElementById("fpv_hud").textContent = d.tag_fresh
+          ? `TAG ${d.tag_id} | ${fmt(d.tag_bearing, " deg", 1)} | ${fmt(d.tag_distance, " cm", 0)}`
+          : `TAG: NONE | YAW: ${fmt(d.yaw_deg, " deg", 1)}`;
 
         document.getElementById("left_cm").textContent = fmtSonar(d.left_cm);
         document.getElementById("center_cm").textContent = fmtSonar(d.center_cm);
         document.getElementById("right_cm").textContent = fmtSonar(d.right_cm);
-        document.getElementById("telemetry_age_s").textContent = fmt(d.telemetry_age_s, " s", 2);
+        document.getElementById("telemetry_age_s").textContent = fmt(d.telemetry_age_s, "s", 2);
 
         const lt = d.left_ticks ?? "--", rt = d.right_ticks ?? "--";
         document.getElementById("ticks").textContent = `${lt} / ${rt}`;
@@ -1025,14 +1556,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const rr = d.right_rpm !== null && d.right_rpm !== undefined ? Number(d.right_rpm).toFixed(1) : "--";
         document.getElementById("rpm").textContent = `${lr} / ${rr}`;
         document.getElementById("mcu_seen").textContent = d.mcu_seen ? "ONLINE" : "WAITING";
-        document.getElementById("camera_age_s").textContent = fmt(d.camera_age_s, " s", 2);
+        document.getElementById("camera_age_s").textContent = fmt(d.camera_age_s, "s", 2);
         document.getElementById("last_event").textContent = d.last_event || "--";
       } catch (e) {
-        setPill("pill-cam", "DASHBOARD DISCONNECTED", "bad");
+        setPill("pill-cam", "DISCONNECTED", "bad");
+      } finally {
+        clearTimeout(timer);
+        setTimeout(poll, 350);
       }
     }
     poll();
-    setInterval(poll, 200);
   </script>
 </body>
 </html>
@@ -1059,12 +1592,26 @@ class StreamHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_POST(self):
+        try:
+            self._do_post()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # never let an API error kill the handler silently
+            traceback.print_exc()
+            try:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            except Exception:
+                pass
+
+    def _do_post(self):
         data = self._read_json()
 
         if self.path == "/api/manual":
             ok, msg = handle_manual_action(
                 str(data.get("action", "stop")),
                 int(data.get("speed", 150)),
+                float(data.get("throttle", 0.0)),
+                float(data.get("steer", 0.0)),
             )
             self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
             return
@@ -1077,7 +1624,10 @@ class StreamHandler(BaseHTTPRequestHandler):
             delivery_abort.set()
             stop_all_motion()
             with state_lock:
-                if state["mode"] in ("RECORD_PREP", "RECORD_DOCKING"):
+                if state["mode"] in ("RECORD_PREP", "RECORD_DOCKING") or state["record_phase"] in (
+                    "PRE_DOCKING",
+                    "AUTO_DOCKING",
+                ):
                     recorder.cancel()
                     state["record_phase"] = "IDLE"
                     state["record_target_tag"] = None
@@ -1112,14 +1662,44 @@ class StreamHandler(BaseHTTPRequestHandler):
             if from_tag is None:
                 from_tag = 0
             from_tag = int(from_tag)
+            skip_dock = bool(data.get("skip_dock", False))
+            recorder.cancel()
             delivery_abort.clear()
             stop_all_motion()
+            if skip_dock:
+                l_t, r_t = read_ticks(0.4)
+                s2 = snapshot()
+                start_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
+                vis_from = s2.get("visible_tags", {}).get(from_tag)
+                if vis_from and (time.monotonic() - vis_from["time"] < 1.0):
+                    start_yaw = wrap_angle_180(start_yaw - float(vis_from["bearing"]))
+                recorder.start(from_tag, start_yaw, l_t, r_t)
+                if str(from_tag) not in hospital_map.nodes:
+                    hospital_map.upsert_node(from_tag, f"Tag {from_tag}", is_room=(from_tag != 0), dock_yaw=start_yaw)
+                with state_lock:
+                    state["pending_save_edge"] = None
+                    state["record_from_tag"] = from_tag
+                    state["record_target_tag"] = None
+                    state["record_note"] = ""
+                    state["active_target_tag_id"] = None
+                    state["record_phase"] = "RECORDING"
+                    state["record_started_at"] = time.monotonic()
+                    state["delivery_status"] = "IDLE"
+                    state["delivery_step"] = ""
+                    state["mode"] = "MANUAL"
+                set_nav_state("MANUAL_IDLE")
+                self._send_json(200, {"ok": True, "record_phase": "RECORDING", "from_tag": from_tag})
+                return
+
             with state_lock:
                 state["pending_save_edge"] = None
                 state["record_from_tag"] = from_tag
                 state["record_target_tag"] = None
+                state["record_note"] = ""
                 state["active_target_tag_id"] = from_tag
                 state["record_phase"] = "PRE_DOCKING"
+                state["delivery_status"] = "IDLE"
+                state["delivery_step"] = ""
                 state["mode"] = "RECORD_PREP"
             self._send_json(200, {"ok": True, "record_phase": "PRE_DOCKING", "from_tag": from_tag})
             return
@@ -1151,13 +1731,16 @@ class StreamHandler(BaseHTTPRequestHandler):
 
             rec = s.get("pending_save_edge")
             if rec is None:
-                try:
-                    send("e")
-                except Exception:
-                    pass
-                time.sleep(0.08)
+                stop_all_motion()
+                time.sleep(0.15)
+                l_t, r_t = read_ticks(0.4)
                 s = snapshot()
-                recorder.update(s["left_ticks"], s["right_ticks"], s["yaw_deg"], manual_ctrl["dir"])
+                recorder.update(
+                    l_t,
+                    r_t,
+                    s["yaw_deg"],
+                    1 if recorder.active and not recorder.paused else 0,
+                )
                 end_yaw = float(s["yaw_deg"]) if s["yaw_deg"] is not None else 0.0
                 if s["tag_time"] and (time.monotonic() - s["tag_time"] < 1.0) and s["tag_id"] == to_tag:
                     end_yaw = wrap_angle_180(end_yaw - float(s["tag_bearing"]))
@@ -1192,10 +1775,14 @@ class StreamHandler(BaseHTTPRequestHandler):
             dest_tag = int(data.get("dest_tag", 0))
             s = snapshot()
             now = time.monotonic()
-            start_tag = s["last_known_tag_id"]
-            if s["tag_time"] and (now - s["tag_time"] < 1.5) and s["tag_id"] is not None:
-                start_tag = int(s["tag_id"])
-            if start_tag is None:
+            vis_fresh = [
+                v for v in s.get("visible_tags", {}).values() if (now - v["time"] < 1.5)
+            ]
+            if vis_fresh:
+                start_tag = int(min(vis_fresh, key=lambda v: v["distance"])["id"])
+            elif s["last_known_tag_id"] is not None:
+                start_tag = int(s["last_known_tag_id"])
+            else:
                 start_tag = 0
             path = hospital_map.find_path(start_tag, dest_tag)
             if path is None:
@@ -1203,6 +1790,9 @@ class StreamHandler(BaseHTTPRequestHandler):
                     400,
                     {"ok": False, "error": f"No recorded route from Tag {start_tag} to Tag {dest_tag}"},
                 )
+                return
+            if not path:
+                self._send_json(400, {"ok": False, "error": f"Already at Tag {dest_tag}"})
                 return
             delivery_abort.clear()
             with state_lock:
@@ -1226,7 +1816,12 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if self.path == "/status":
-            self._send_json(200, status_payload())
+            try:
+                self._send_json(200, status_payload())
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:
+                traceback.print_exc()
             return
         if self.path != "/video":
             self.send_error(404)
@@ -1270,42 +1865,6 @@ def stream_server_worker():
 
 
 # ------------------------- MOTOR / NAVIGATION -------------------------
-def wait_for_result(prefixes, timeout_s, abort_if_tag_lost=False):
-    deadline = time.monotonic() + timeout_s
-    last_tag_seen = time.monotonic()
-    while time.monotonic() < deadline:
-        if camera_stop.is_set() or delivery_abort.is_set():
-            send("x")
-            return None
-        s = snapshot()
-        if s["tag_time"] and time.monotonic() - s["tag_time"] < 0.6:
-            last_tag_seen = time.monotonic()
-        if abort_if_tag_lost and time.monotonic() - last_tag_seen > TAG_LOST_STOP_S:
-            send("x")
-            print("NAV: target lost during movement; motors stopped", flush=True)
-            return None
-        try:
-            line = command_events.get(timeout=0.1)
-        except queue.Empty:
-            continue
-        if line.startswith(prefixes):
-            return line
-    send("x")
-    return None
-
-
-def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True):
-    degrees = max(1.0, min(float(degrees), max_deg))
-    clear_command_events()
-    send(f"t{direction}{degrees:.1f}")
-    line = wait_for_result(("tDONE", "tERROR"), 10.0, abort_if_tag_lost=abort_if_tag_lost)
-    if line is None:
-        print("NAV: turn aborted or timed out", flush=True)
-        return False
-    print("TURN RESULT:", line, flush=True)
-    return line.startswith("tDONE,TARGET_REACHED")
-
-
 def set_nav_state(nav_state, target_yaw=None, target_dist=None):
     with state_lock:
         prev = state["nav_state"]
@@ -1316,12 +1875,87 @@ def set_nav_state(nav_state, target_yaw=None, target_dist=None):
         print(f"NAV STATE: {nav_state}", flush=True)
 
 
-def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance):
+def do_turn(direction, degrees, max_deg=MAX_HARD_TURN_DEG, abort_if_tag_lost=True, check_abort=True):
+    """Command a firmware gyro turn and wait for its result.
+
+    Waits for the tSTART acknowledgement first, so a late 'tDONE,CANCELLED' left over from a
+    previous turn can never be mistaken for the result of this one.
+    """
+    degrees = max(1.0, min(float(degrees), float(max_deg), 179.0))
+    clear_command_events()
+    send(f"t{direction}{degrees:.1f}")
+    deadline = time.monotonic() + 6.0
+    seen_start = False
+    last_tag_seen = time.monotonic()
+    while time.monotonic() < deadline:
+        if camera_stop.is_set() or (check_abort and delivery_abort.is_set()):
+            send("x")
+            return False
+        s = snapshot()
+        if s["tag_time"] and time.monotonic() - s["tag_time"] < 0.6:
+            last_tag_seen = time.monotonic()
+        if abort_if_tag_lost and time.monotonic() - last_tag_seen > TAG_LOST_STOP_S:
+            send("x")
+            print("NAV: target lost during turn; motors stopped", flush=True)
+            return False
+        try:
+            line = command_events.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if line.startswith("tERROR"):
+            print("TURN ERROR:", line, flush=True)
+            return False
+        if line.startswith("tSTART"):
+            seen_start = True
+            continue
+        if seen_start and line.startswith("tDONE"):
+            print("TURN RESULT:", line, flush=True)
+            return line.startswith("tDONE,TARGET_REACHED")
+    send("x")
+    print("NAV: turn timed out", flush=True)
+    return False
+
+
+def turn_to_yaw(target_yaw, tol=4.0, tries=4):
+    """Closed-loop pivot to an absolute IMU yaw (splits big turns, retries after short/IMU-stale turns)."""
+    for _ in range(tries):
+        if aborted():
+            return False
+        s = snapshot()
+        cur = s["yaw_deg"]
+        if cur is None:
+            return False
+        diff = wrap_angle_180(target_yaw - float(cur))
+        if abs(diff) <= tol:
+            return True
+        direction = "L" if diff > 0 else "R"
+        do_turn(direction, min(abs(diff), MAX_TURN_CHUNK_DEG), max_deg=MAX_TURN_CHUNK_DEG, abort_if_tag_lost=False)
+        time.sleep(0.25)  # let yaw telemetry settle
+    s = snapshot()
+    if s["yaw_deg"] is None:
+        return False
+    return abs(wrap_angle_180(target_yaw - float(s["yaw_deg"]))) <= tol * 2.0
+
+
+def read_ticks(timeout=0.5):
+    """Ask for fresh encoder ticks and wait until they arrive."""
+    t0 = time.monotonic()
+    send("e")
+    while time.monotonic() - t0 < timeout:
+        s = snapshot()
+        if s["ticks_time"] > t0 and s["left_ticks"] is not None:
+            return s["left_ticks"], s["right_ticks"]
+        time.sleep(0.02)
+    s = snapshot()
+    return s["left_ticks"], s["right_ticks"]
+
+
+def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance, allow_coast=True):
     """Run one iteration of IMU-guided AprilTag homing. Returns (was_tracking, locked_target_yaw, locked_distance, arrived)."""
     tag_age = (now - s["tag_time"]) if s["tag_time"] else 999.0
     tag_fresh = tag_age < TAG_FRESH_S
-    coast_limit = TAG_CLOSE_COAST_S if (locked_distance is not None and locked_distance < 70.0) else TAG_COAST_S
-    tag_coasting = (not tag_fresh) and was_tracking and (tag_age < coast_limit)
+    coast_limit = TAG_CLOSE_COAST_S if (locked_distance is not None and locked_distance < STOP_DISTANCE_CM + 25.0) else TAG_COAST_S
+    tag_coasting = allow_coast and (not tag_fresh) and was_tracking and (tag_age < coast_limit)
 
     if not tag_fresh and not tag_coasting:
         set_nav_state("WAITING_TAG")
@@ -1350,6 +1984,7 @@ def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance
 
     telemetry_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
     center_cm = s["center_cm"]
+    # Target is STOP_DISTANCE_CM (70 cm), so <= 35 cm is always an obstacle / imminent wall crash.
     if telemetry_fresh and center_cm is not None and center_cm <= OBSTACLE_STOP_CM:
         send("x")
         set_nav_state("OBSTACLE_TURN", locked_target_yaw, distance)
@@ -1372,16 +2007,19 @@ def run_tag_homing_step(s, now, was_tracking, locked_target_yaw, locked_distance
     if s["imu_ready"] and locked_target_yaw is not None:
         set_nav_state("IMU_TRACKING" if tag_fresh else "IMU_COASTING", locked_target_yaw, distance)
         if tag_fresh or s["motion_state"] != 2:
-            rem_cm = max(10.5, min(MAX_DRIVE_STEP_CM, (distance - STOP_DISTANCE_CM) + 10.0))
-            send(f"dG{rem_cm:.1f},{locked_target_yaw:.2f}")
+            rem_cm = max(
+                DRIVE_LEAD_CM + 1.5,
+                min(MAX_DRIVE_STEP_CM, (distance - STOP_DISTANCE_CM) + DRIVE_LEAD_CM),
+            )
+            send_guided_drive(rem_cm, locked_target_yaw, s["motion_state"])
         return was_tracking, locked_target_yaw, locked_distance, False
 
     if tag_fresh:
         set_nav_state("PWM_TRACKING", None, distance)
         base_pwm = BASE_DRIVE_PWM if distance > 70.0 else MIN_DRIVE_PWM
         steer = max(-MAX_STEER_PWM, min(MAX_STEER_PWM, int(round(STEER_KP * bearing))))
-        left_pwm = max(0, min(220, base_pwm + steer))
-        right_pwm = max(0, min(220, base_pwm - steer))
+        left_pwm = max(0, min(235, base_pwm + steer))
+        right_pwm = max(0, min(235, base_pwm - steer))
         send(f"c{left_pwm},{right_pwm}")
     else:
         send("x")
@@ -1396,56 +2034,339 @@ def _encoder_dist_cm(l_now, r_now, l_base, r_base):
     return ((dl + dr) * 0.5) * CM_PER_TICK
 
 
-def dock_at_tag(target_tag_id: int, record_dir: bool = False, timeout_s: float = 25.0) -> bool:
-    """Autonomously home onto target_tag_id and stop centered at STOP_DISTANCE_CM."""
+def _sample_fresh_tag(target_tag_id: int, samples: int = 3, max_wait_s: float = 0.55):
+    """Collect a few fresh detections after stopping to average out frame jitter."""
+    dists, bearings = [], []
+    last_t = 0.0
+    deadline = time.monotonic() + max_wait_s
+    while len(dists) < samples and time.monotonic() < deadline:
+        s = snapshot()
+        vis = s.get("visible_tags", {}).get(int(target_tag_id))
+        if vis and vis["time"] > last_t and (time.monotonic() - vis["time"] < 0.35):
+            last_t = vis["time"]
+            dists.append(float(vis["distance"]))
+            bearings.append(float(vis["bearing"]))
+        time.sleep(0.05)
+    if not dists:
+        return None, None
+    return sum(dists) / len(dists), sum(bearings) / len(bearings)
+
+
+def dock_at_tag(target_tag_id: int, timeout_s: float = 30.0) -> bool:
+    """Autonomously dock with tag centered (|bearing| <= ALIGN_TOLERANCE_DEG) at STOP_DISTANCE_CM."""
+    tid = int(target_tag_id)
     with state_lock:
-        state["active_target_tag_id"] = int(target_tag_id)
+        state["active_target_tag_id"] = tid
     was_t, lock_yaw, lock_dist = False, None, None
-    align_retries = 0
+    last_seen_bearing = 0.0
+    settle_retries = 0
+    miss_avg = 0
+    recover_step = 0
+    lost_since = None
     deadline = time.monotonic() + timeout_s
 
-    while time.monotonic() < deadline and not delivery_abort.is_set() and not camera_stop.is_set():
+    while time.monotonic() < deadline and not aborted():
         s = snapshot()
         now = time.monotonic()
-        vis = s.get("visible_tags", {}).get(int(target_tag_id))
-        if vis and (now - vis["time"] < TAG_FRESH_S):
-            if vis["distance"] <= STOP_DISTANCE_CM:
-                if abs(vis["bearing"]) <= ALIGN_TOLERANCE_DEG or align_retries >= 2:
-                    send("x")
-                    if record_dir:
-                        manual_ctrl["dir"] = 0
-                    set_nav_state("ARRIVED", lock_yaw, vis["distance"])
-                    return True
-                # Slightly crooked at 45cm: back up briefly so IMU-guided pull-in centers it
-                align_retries += 1
-                if record_dir:
-                    manual_ctrl["dir"] = -1
-                send("c-165,-165")
-                time.sleep(0.28)
+        tele_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
+        if tele_fresh and s["center_cm"] is not None and s["center_cm"] <= 42:
+            send("x")
+            send("c-150,-150")
+            time.sleep(0.22)
+            send("x")
+            time.sleep(0.15)
+            was_t = False
+            continue
+
+        vis = s.get("visible_tags", {}).get(tid)
+        fresh = bool(vis and (now - vis["time"] < TAG_FRESH_S))
+
+        if fresh:
+            lost_since = None
+            recover_step = 0
+            dist = float(vis["distance"])
+            bearing = float(vis["bearing"])
+            last_seen_bearing = bearing
+
+            # Stage 2: Precision center settle once at target distance
+            if dist <= STOP_DISTANCE_CM + 2.0:
                 send("x")
-                time.sleep(0.10)
+                time.sleep(0.20)
+                avg_d, avg_b = _sample_fresh_tag(tid, samples=2, max_wait_s=0.45)
+                if avg_d is None:
+                    miss_avg += 1
+                    if miss_avg < 2:
+                        time.sleep(0.1)
+                        continue
+                    miss_avg = 0
+                    avg_d, avg_b = dist, bearing
+                else:
+                    miss_avg = 0
+
+                if (
+                    (abs(avg_d - STOP_DISTANCE_CM) <= DOCK_DIST_TOL_CM and abs(avg_b) <= ALIGN_TOLERANCE_DEG)
+                    or (settle_retries >= 3 and abs(avg_d - STOP_DISTANCE_CM) <= 8.0 and abs(avg_b) <= 6.0)
+                    or settle_retries >= 5
+                ):
+                    send("x")
+                    set_nav_state("ARRIVED", lock_yaw, avg_d)
+                    return True
+
+                settle_retries += 1
+                if avg_d < STOP_DISTANCE_CM - DOCK_DIST_TOL_CM:
+                    send("c-150,-150")
+                    time.sleep(0.24)
+                    send("x")
+                    time.sleep(0.15)
+                elif abs(avg_b) > ALIGN_TOLERANCE_DEG:
+                    if abs(avg_b) > 20.0:
+                        # far off to the side: back up so tag stays in FOV while turning
+                        send("c-150,-150")
+                        time.sleep(0.26)
+                        send("x")
+                        time.sleep(0.12)
+                    turn_dir = "R" if avg_b > 0 else "L"
+                    do_turn(turn_dir, min(abs(avg_b), 25.0), max_deg=25.0, abort_if_tag_lost=False)
+                else:
+                    yaw_now = float(s["yaw_deg"]) if s["yaw_deg"] is not None else 0.0
+                    aim_y = wrap_angle_180(yaw_now - avg_b)
+                    send(f"dG{DRIVE_LEAD_CM + 2.5:.1f},{aim_y:.2f}")
+                    time.sleep(0.22)
+                    send("x")
+                    time.sleep(0.12)
+                was_t = False
                 continue
 
-            if record_dir:
-                manual_ctrl["dir"] = 1
-            # Ensure run_tag_homing_step sees this tag's detection
-            s["tag_id"] = vis["id"]
-            s["tag_bearing"] = vis["bearing"]
-            s["tag_distance"] = vis["distance"]
-            s["tag_target_yaw"] = vis["target_yaw"]
+            # Stage 1: Keep tag aimed straight at center of frame (never steer off-tag)
+            s["tag_id"] = tid
+            s["tag_bearing"] = bearing
+            s["tag_distance"] = dist
+            s["tag_target_yaw"] = (
+                wrap_angle_180(float(s["yaw_deg"]) - bearing)
+                if s["yaw_deg"] is not None
+                else vis["target_yaw"]
+            )
             s["tag_time"] = vis["time"]
+        else:
+            if lost_since is None:
+                lost_since = now
+            if vis is not None:
+                s["tag_id"] = tid
+                s["tag_bearing"] = float(vis["bearing"])
+                s["tag_distance"] = float(vis["distance"])
+                s["tag_target_yaw"] = vis["target_yaw"]
+                s["tag_time"] = vis["time"]
 
-        was_t, lock_yaw, lock_dist, arrived = run_tag_homing_step(s, now, was_t, lock_yaw, lock_dist)
+            # Out of sight: stop immediately (no blind coasting into a wall), back up slightly, then sweep
+            if not was_t and (now - lost_since) > 0.55:
+                send("x")
+                if recover_step == 0:
+                    send("c-150,-150")
+                    time.sleep(0.35)
+                    send("x")
+                elif recover_step == 1:
+                    first_dir = "R" if last_seen_bearing >= 0 else "L"
+                    do_turn(first_dir, 18.0, max_deg=25.0, abort_if_tag_lost=False)
+                elif recover_step == 2:
+                    opp_dir = "L" if last_seen_bearing >= 0 else "R"
+                    do_turn(opp_dir, 36.0, max_deg=45.0, abort_if_tag_lost=False)
+                else:
+                    break
+                recover_step += 1
+                lost_since = time.monotonic()
+                time.sleep(0.15)
+                continue
+
+        was_t, lock_yaw, lock_dist, arrived = run_tag_homing_step(
+            s, now, was_t, lock_yaw, lock_dist, allow_coast=False
+        )
         if arrived:
-            if record_dir:
-                manual_ctrl["dir"] = 0
-            return True
-        time.sleep(0.10)
+            was_t = False
+        time.sleep(0.08)
 
     send("x")
-    if record_dir:
-        manual_ctrl["dir"] = 0
     return False
+
+
+# ------------------------- DELIVERY (REPLAY) -------------------------
+def delivery_fail(status, step):
+    send("x")
+    if delivery_abort.is_set():
+        return  # user already took over
+    print(f"DELIVERY FAILED: {status} - {step}", flush=True)
+    with state_lock:
+        state["delivery_status"] = status
+        state["delivery_step"] = step
+        state["mode"] = "MANUAL"
+        state["active_target_tag_id"] = None
+    set_nav_state("MANUAL_IDLE")
+
+
+def wait_obstacle_clear(target_yaw):
+    """Stand still until center sonar clears (with hysteresis). False on timeout or abort."""
+    send("x")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < OBSTACLE_WAIT_TIMEOUT_S:
+        if aborted():
+            return False
+        s = snapshot()
+        c = s["center_cm"]
+        if c is None or c > REPLAY_OBSTACLE_STOP_CM + 10.0:
+            return True
+        with state_lock:
+            state["delivery_status"] = "OBSTACLE_WAIT"
+        set_nav_state("WAITING_OBSTACLE", target_yaw)
+        time.sleep(0.2)
+    return False
+
+
+def replay_reverse(seg_cm, target_yaw):
+    s = snapshot()
+    cur = s["yaw_deg"]
+    if cur is not None and abs(wrap_angle_180(target_yaw - float(cur))) >= PIVOT_THRESHOLD_DEG:
+        set_nav_state("PATH_PIVOT", target_yaw)
+        turn_to_yaw(target_yaw, tol=4.0)
+    bl, br = read_ticks()
+    best = 0.0
+    last_prog = time.monotonic()
+    deadline = time.monotonic() + max(15.0, seg_cm / 4.0 + 8.0)
+    while True:
+        if aborted():
+            send("x")
+            return "ABORT"
+        now = time.monotonic()
+        s = snapshot()
+        traveled = _encoder_dist_cm(s["left_ticks"], s["right_ticks"], bl, br)
+        if traveled >= seg_cm - 1.0:
+            break
+        if traveled > best + 0.5:
+            best = traveled
+            last_prog = now
+        elif now - last_prog > SEG_NO_PROGRESS_S or now > deadline:
+            send("x")
+            return "STUCK"
+        send("c-150,-150")
+        time.sleep(0.15)
+    send("x")
+    return "DONE"
+
+
+def drive_forward_until(seg_cm, target_yaw, check_tag_id=None, lead_cm=DRIVE_LEAD_CM):
+    """Drive forward along target_yaw for seg_cm using encoder ticks and IMU."""
+    bl, br = read_ticks()
+    best = 0.0
+    last_prog = time.monotonic()
+    deadline = time.monotonic() + max(20.0, seg_cm / 4.0 + 12.0)
+
+    while not aborted():
+        s = snapshot()
+        now = time.monotonic()
+
+        if check_tag_id is not None:
+            vis_to = s.get("visible_tags", {}).get(int(check_tag_id))
+            if (
+                vis_to
+                and (now - vis_to["time"] < TAG_FRESH_S)
+                and vis_to["distance"] <= EARLY_TAG_MAX_CM
+                and (s.get("tag_streaks", {}).get(int(check_tag_id), 0) >= 2 or vis_to.get("side_px", 0) >= 10)
+            ):
+                return "TAG_SPOTTED", best
+
+        tele_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
+        if tele_fresh and s["center_cm"] is not None and s["center_cm"] <= REPLAY_OBSTACLE_STOP_CM:
+            if not wait_obstacle_clear(target_yaw):
+                return ("ABORT" if aborted() else "OBSTACLE_TIMEOUT"), best
+            last_prog = time.monotonic()
+            continue
+
+        traveled = _encoder_dist_cm(s["left_ticks"], s["right_ticks"], bl, br)
+        if traveled >= seg_cm - 1.0:
+            return "DONE", traveled
+
+        if traveled > best + 0.5:
+            best = traveled
+            last_prog = now
+        elif now - last_prog > SEG_NO_PROGRESS_S:
+            send("x")
+            return "STUCK", traveled
+
+        if now > deadline:
+            send("x")
+            return "TIMEOUT", traveled
+
+        with state_lock:
+            state["delivery_status"] = "NAVIGATING_PATH"
+        set_nav_state("PATH_DRIVE", target_yaw, round(seg_cm - traveled, 1))
+
+        if s["imu_ready"]:
+            rem_cmd = max(DRIVE_LEAD_CM + 2.0, min(MAX_DRIVE_STEP_CM, (seg_cm - traveled) + lead_cm))
+            send_guided_drive(rem_cmd, target_yaw, s["motion_state"])
+        else:
+            send("c150,150")
+        time.sleep(0.14)
+
+    send("x")
+    return "ABORT", best
+
+
+def replay_edge(edge, yaw_offset, leg_idx, total_legs, is_final_leg):
+    to_tag = edge["to_tag"]
+    segments = edge.get("segments", [])
+    early_tag_spotted = False
+
+    for seg_idx, seg in enumerate(segments):
+        if aborted():
+            send("x")
+            return "ABORT"
+
+        seg_cm = float(seg.get("cm", 0.0))
+        if seg_cm < 1.0:
+            continue
+        seg_dir = int(seg.get("dir", 1))
+        target_yaw = wrap_angle_180(float(seg["yaw"]) - yaw_offset)
+
+        s = snapshot()
+        cur_yaw = float(s["yaw_deg"]) if s["yaw_deg"] is not None else target_yaw
+        yaw_diff = wrap_angle_180(target_yaw - cur_yaw)
+
+        if abs(yaw_diff) >= PIVOT_THRESHOLD_DEG:
+            send("x")
+            set_nav_state("PATH_PIVOT", target_yaw)
+            turn_to_yaw(target_yaw, tol=4.0)
+
+        if seg_dir < 0:
+            set_nav_state(f"PATH_REV_{seg_idx + 1}", target_yaw, round(seg_cm, 1))
+            res = replay_reverse(seg_cm, target_yaw)
+            if res != "DONE":
+                return res
+            continue
+
+        # Chain straight forward segments smoothly without braking if next segment is aligned
+        lead_cm = DRIVE_LEAD_CM
+        if seg_idx + 1 < len(segments):
+            nxt = segments[seg_idx + 1]
+            if int(nxt.get("dir", 1)) >= 0 and float(nxt.get("cm", 0.0)) >= 1.0:
+                nxt_yaw = wrap_angle_180(float(nxt["yaw"]) - yaw_offset)
+                if abs(wrap_angle_180(nxt_yaw - target_yaw)) < PIVOT_THRESHOLD_DEG:
+                    lead_cm = CHAIN_LEAD_CM
+
+        check_tid = to_tag if seg_idx >= max(0, len(segments) - 2) else None
+        set_nav_state(f"PATH_SEG_{seg_idx + 1}", target_yaw, round(seg_cm, 1))
+        res, _ = drive_forward_until(seg_cm, target_yaw, check_tag_id=check_tid, lead_cm=lead_cm)
+
+        if res == "TAG_SPOTTED":
+            send("x")
+            early_tag_spotted = True
+            break
+        if res != "DONE":
+            send("x")
+            return res
+        if lead_cm == DRIVE_LEAD_CM:
+            send("x")
+
+    if not early_tag_spotted:
+        send("x")
+    return "TAG_SPOTTED" if early_tag_spotted else "DONE"
 
 
 def execute_delivery():
@@ -1455,28 +2376,37 @@ def execute_delivery():
     dest_node = hospital_map.nodes.get(str(dest_tag), {})
     dest_name = dest_node.get("name", f"Tag {dest_tag}")
 
-    # Step 0: Canonical pre-docking at starting tag so initial position/angle never breaks playback
+    # Step 0: Pre-dock onto start tag if visible in frame (like c1e49fe), otherwise replay from current pose
     if path:
         start_tag = path[0]["from_tag"]
         vis_start = s.get("visible_tags", {}).get(start_tag)
+        if not (vis_start and (time.monotonic() - vis_start["time"] < 1.5)):
+            time.sleep(0.4)
+            s = snapshot()
+            vis_start = s.get("visible_tags", {}).get(start_tag)
         if vis_start and (time.monotonic() - vis_start["time"] < 1.5):
             with state_lock:
                 state["delivery_status"] = f"PRE_DOCKING_TAG_{start_tag}"
-                state["delivery_step"] = f"Aligning at Tag {start_tag} before departure"
-            dock_at_tag(start_tag, record_dir=False, timeout_s=20.0)
-            time.sleep(0.15)
+                state["delivery_step"] = f"Auto-docking at Tag {start_tag} before departure"
+            docked_start = dock_at_tag(start_tag, timeout_s=30.0)
+            if not docked_start:
+                delivery_fail(
+                    f"FAILED_DOCK_TAG_{start_tag}",
+                    f"Could not dock onto start Tag {start_tag}; move closer/aim at tag",
+                )
+                return
+            time.sleep(0.20)
 
     yaw_offset = None
     total_legs = len(path)
 
     for leg_idx, edge in enumerate(path):
-        if delivery_abort.is_set() or camera_stop.is_set():
+        if aborted():
             send("x")
             return
 
         from_tag = edge["from_tag"]
         to_tag = edge["to_tag"]
-        segments = edge.get("segments", [])
         to_name = hospital_map.nodes.get(str(to_tag), {}).get("name", f"Tag {to_tag}")
 
         with state_lock:
@@ -1489,132 +2419,41 @@ def execute_delivery():
         cur_yaw = float(s["yaw_deg"]) if s["yaw_deg"] is not None else 0.0
         vis_from = s.get("visible_tags", {}).get(from_tag)
         expected_dock_yaw = float(edge.get("dock_facing_yaw", edge["start_yaw"]))
-        if yaw_offset is None:
-            if vis_from and (now - vis_from["time"] < 1.2):
-                facing = wrap_angle_180(cur_yaw - vis_from["bearing"])
-                yaw_offset = wrap_angle_180(expected_dock_yaw - facing)
-            else:
-                yaw_offset = wrap_angle_180(expected_dock_yaw - cur_yaw)
+        if vis_from and (now - vis_from["time"] < 1.2):
+            facing = wrap_angle_180(cur_yaw - vis_from["bearing"])
+            yaw_offset = wrap_angle_180(expected_dock_yaw - facing)
+        elif yaw_offset is None:
+            yaw_offset = wrap_angle_180(expected_dock_yaw - cur_yaw)
 
-        early_tag_spotted = False
-        for seg_idx, seg in enumerate(segments):
-            if delivery_abort.is_set() or camera_stop.is_set():
-                send("x")
-                return
+        res = replay_edge(edge, yaw_offset, leg_idx, total_legs, leg_idx == total_legs - 1)
+        if res == "ABORT" or aborted():
+            send("x")
+            return
+        if res in ("STUCK", "TIMEOUT", "OBSTACLE_TIMEOUT"):
+            delivery_fail(res, f"Leg {leg_idx + 1}/{total_legs} halted ({res}) before Tag {to_tag}")
+            return
 
-            seg_cm = float(seg.get("cm", 0.0))
-            if seg_cm < 1.0:
-                continue
-            seg_dir = int(seg.get("dir", 1))
-            target_yaw = wrap_angle_180(float(seg["yaw"]) - yaw_offset)
-            is_last_seg = seg_idx == len(segments) - 1
+        # Turn toward expected tag facing angle if not yet visible before docking
+        s = snapshot()
+        vis_to = s.get("visible_tags", {}).get(to_tag)
+        if not (vis_to and (time.monotonic() - vis_to["time"] < TAG_FRESH_S)):
+            face_yaw = wrap_angle_180(float(edge.get("end_yaw", edge["start_yaw"])) - yaw_offset)
+            set_nav_state("FACE_TAG", face_yaw)
+            turn_to_yaw(face_yaw, tol=6.0)
+            time.sleep(0.25)
 
-            s = snapshot()
-            cur_yaw = float(s["yaw_deg"]) if s["yaw_deg"] is not None else target_yaw
-            yaw_diff = wrap_angle_180(target_yaw - cur_yaw)
-
-            # Large corner/reversal between segments: pivot first
-            if abs(yaw_diff) >= 35.0:
-                send("x")
-                set_nav_state("PATH_PIVOT", target_yaw)
-                turn_dir = "L" if yaw_diff > 0 else "R"
-                do_turn(turn_dir, abs(yaw_diff), max_deg=180.0, abort_if_tag_lost=False)
-
-            send("e")
-            time.sleep(0.06)
-            s = snapshot()
-            base_l, base_r = s["left_ticks"], s["right_ticks"]
-            traveled = 0.0
-            last_tick_time = time.monotonic()
-
-            while traveled < seg_cm:
-                if delivery_abort.is_set() or camera_stop.is_set():
-                    send("x")
-                    return
-
-                s = snapshot()
-                now = time.monotonic()
-
-                # Switch early to visual homing near the end of the leg once to_tag is visible
-                if seg_idx >= max(0, len(segments) - 2):
-                    vis_to = s.get("visible_tags", {}).get(to_tag)
-                    if vis_to and (now - vis_to["time"] < TAG_FRESH_S):
-                        early_tag_spotted = True
-                        break
-
-                tele_fresh = s["telemetry_time"] and (now - s["telemetry_time"] < 0.8)
-                if tele_fresh and s["center_cm"] is not None and s["center_cm"] <= OBSTACLE_STOP_CM and seg_dir >= 0:
-                    send("x")
-                    set_nav_state("WAITING_OBSTACLE", target_yaw)
-                    with state_lock:
-                        state["delivery_status"] = "OBSTACLE_WAIT"
-                    time.sleep(0.25)
-                    continue
-
-                with state_lock:
-                    state["delivery_status"] = "NAVIGATING_PATH"
-                set_nav_state(f"PATH_SEG_{seg_idx + 1}", target_yaw, round(seg_cm - traveled, 1))
-
-                new_dist = _encoder_dist_cm(s["left_ticks"], s["right_ticks"], base_l, base_r)
-                if new_dist > traveled + 0.1:
-                    last_tick_time = now
-                traveled = new_dist
-
-                # Fallback guard if encoder ticks are missing
-                if now - last_tick_time > 4.0 and s["motion_state"] == 0:
-                    break
-
-                rem_seg = max(2.0, seg_cm - traveled)
-                if seg_dir >= 0:
-                    lead = 10.0 if is_last_seg else 15.0
-                    rem_cmd = max(10.5, min(MAX_DRIVE_STEP_CM, rem_seg + lead))
-                    send(f"dG{rem_cmd:.1f},{target_yaw:.2f}")
-                else:
-                    send("c-145,-145")
-
-                time.sleep(0.10)
-
-            if early_tag_spotted:
-                break
-
-        # Final visual homing onto to_tag (even if it wasn't visible earlier on the route)
+        # Final visual homing onto to_tag
         with state_lock:
             state["delivery_status"] = f"HOMING_TAG_{to_tag}"
             state["delivery_step"] = f"Leg {leg_idx + 1}/{total_legs}: Docking at {to_name}"
 
-        # Wait briefly or sweep gently to acquire to_tag if just out of frame
-        acquired = early_tag_spotted
-        acquire_deadline = time.monotonic() + 2.0
-        sweep_step = 0
-        while not acquired and not delivery_abort.is_set() and not camera_stop.is_set():
-            s = snapshot()
-            now = time.monotonic()
-            vis_to = s.get("visible_tags", {}).get(to_tag)
-            if vis_to and (now - vis_to["time"] < TAG_FRESH_S):
-                acquired = True
-                break
-            if now > acquire_deadline:
-                if sweep_step == 0:
-                    do_turn("L", 22.0, max_deg=30.0, abort_if_tag_lost=False)
-                elif sweep_step == 1:
-                    do_turn("R", 44.0, max_deg=50.0, abort_if_tag_lost=False)
-                else:
-                    break
-                sweep_step += 1
-                acquire_deadline = time.monotonic() + 1.2
-            time.sleep(0.1)
-
-        if not acquired:
-            send("x")
-            with state_lock:
-                state["delivery_status"] = f"TAG_{to_tag}_NOT_FOUND"
-                state["mode"] = "MANUAL"
-                state["active_target_tag_id"] = None
-            set_nav_state("MANUAL_IDLE")
+        docked_end = dock_at_tag(to_tag, timeout_s=30.0)
+        if not docked_end:
+            delivery_fail(
+                f"FAILED_DOCK_TAG_{to_tag}",
+                f"Could not find/dock at Tag {to_tag}",
+            )
             return
-
-        # Home until centered within STOP_DISTANCE_CM
-        dock_at_tag(to_tag, record_dir=False, timeout_s=25.0)
         with state_lock:
             state["last_known_tag_id"] = to_tag
 
@@ -1632,6 +2471,26 @@ def execute_delivery():
     set_nav_state("ARRIVED")
 
 
+def nav_failsafe(where, exc):
+    traceback.print_exc()
+    print(f"NAV FAILSAFE ({where}): {exc}", flush=True)
+    delivery_abort.set()
+    recorder.cancel()
+    try:
+        send("x")
+    except Exception:
+        pass
+    with state_lock:
+        state["mode"] = "MANUAL"
+        state["record_phase"] = "IDLE"
+        state["record_target_tag"] = None
+        state["pending_save_edge"] = None
+        state["active_target_tag_id"] = None
+        state["delivery_status"] = f"FAILSAFE:{where}"
+        state["delivery_step"] = str(exc)
+    set_nav_state("MANUAL_IDLE")
+
+
 def navigation_worker():
     print("NAV: ready (starting in MANUAL mode; use web UI to drive, record, or deliver)", flush=True)
     last_stop_sent = 0.0
@@ -1640,157 +2499,232 @@ def navigation_worker():
     locked_distance = None
 
     while not camera_stop.is_set():
-        s = snapshot()
-        now = time.monotonic()
-        mode = s["mode"]
+        try:
+            s = snapshot()
+            now = time.monotonic()
+            mode = s["mode"]
 
-        if mode == "DELIVERING":
-            execute_delivery()
-            was_tracking = False
-            locked_target_yaw = None
-            locked_distance = None
-            time.sleep(0.1)
-            continue
-
-        if mode == "RECORD_PREP":
-            from_tag = s["record_from_tag"] if s["record_from_tag"] is not None else 0
-            vis_from = s.get("visible_tags", {}).get(from_tag)
-            if vis_from and (now - vis_from["time"] < 1.5):
-                dock_at_tag(from_tag, record_dir=False, timeout_s=20.0)
-            if delivery_abort.is_set() or snapshot()["mode"] != "RECORD_PREP":
-                time.sleep(0.1)
-                continue
-            try:
-                send("e")
-            except Exception:
-                pass
-            time.sleep(0.08)
-            s2 = snapshot()
-            start_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
-            vis_from = s2.get("visible_tags", {}).get(from_tag)
-            if vis_from and (time.monotonic() - vis_from["time"] < 1.0):
-                start_yaw = wrap_angle_180(start_yaw - float(vis_from["bearing"]))
-            recorder.start(from_tag, start_yaw, s2["left_ticks"], s2["right_ticks"])
-            if str(from_tag) not in hospital_map.nodes:
-                hospital_map.upsert_node(from_tag, f"Tag {from_tag}", is_room=(from_tag != 0), dock_yaw=start_yaw)
-            with state_lock:
-                state["record_phase"] = "RECORDING"
-                state["record_started_at"] = time.monotonic()
-                state["active_target_tag_id"] = None
-                state["mode"] = "MANUAL"
-            set_nav_state("MANUAL_IDLE")
-            time.sleep(0.08)
-            continue
-
-        if mode == "RECORD_DOCKING":
-            target_tid = s["record_target_tag"]
-            if target_tid is not None:
-                dock_at_tag(int(target_tid), record_dir=True, timeout_s=25.0)
-            if delivery_abort.is_set() or snapshot()["mode"] != "RECORD_DOCKING":
-                time.sleep(0.1)
-                continue
-            try:
-                send("e")
-            except Exception:
-                pass
-            time.sleep(0.08)
-            s2 = snapshot()
-            recorder.update(s2["left_ticks"], s2["right_ticks"], s2["yaw_deg"], 1)
-            end_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
-            vis_to = s2.get("visible_tags", {}).get(target_tid)
-            if vis_to and (time.monotonic() - vis_to["time"] < 1.0):
-                end_yaw = wrap_angle_180(end_yaw - float(vis_to["bearing"]))
-            finished = recorder.finish(end_yaw)
-            with state_lock:
-                state["pending_save_edge"] = finished
-                state["record_phase"] = "READY_TO_SAVE"
-                state["active_target_tag_id"] = None
-                state["mode"] = "MANUAL"
-            set_nav_state("ARRIVED")
-            time.sleep(0.1)
-            continue
-
-        if mode == "MANUAL":
-            was_tracking = False
-            locked_target_yaw = None
-            locked_distance = None
-            with manual_lock:
-                act = manual_ctrl["action"]
-                last_t = manual_ctrl["last_time"]
-                if act != "stop" and (now - last_t > MANUAL_HEARTBEAT_TIMEOUT_S):
-                    manual_ctrl["action"] = "stop"
-                    manual_ctrl["dir"] = 0
-                    manual_ctrl["hold_yaw"] = None
+            if mode == "DELIVERING":
+                try:
+                    execute_delivery()
+                except Exception as exc:
+                    traceback.print_exc()
+                    print(f"DELIVERY ERROR: {exc}", flush=True)
                     send("x")
+                    with state_lock:
+                        state["mode"] = "MANUAL"
+                        state["active_target_tag_id"] = None
+                        state["delivery_status"] = f"ERROR: {exc}"
                     set_nav_state("MANUAL_IDLE")
+                was_tracking = False
+                locked_target_yaw = None
+                locked_distance = None
+                time.sleep(0.1)
+                continue
 
-            # Auto-dock when a new tag enters frame during Record Mode
-            if (
-                s["record_phase"] == "RECORDING"
-                and s["auto_dock_next"]
-                and recorder.active
-                and (recorder.total_cm >= AUTO_DOCK_MIN_TRAVEL_CM or (now - s["record_started_at"]) >= 1.5)
-            ):
-                for tid, vis in s.get("visible_tags", {}).items():
-                    if tid == recorder.from_tag:
-                        continue
-                    if (now - vis["time"] < TAG_FRESH_S) and vis["distance"] <= 280.0 and s["tag_streaks"].get(tid, 0) >= 2:
+            if mode == "RECORD_PREP":
+                from_tag = s["record_from_tag"] if s["record_from_tag"] is not None else 0
+                docked = False
+                try:
+                    docked = dock_at_tag(from_tag, timeout_s=35.0)
+                except Exception as exc:
+                    traceback.print_exc()
+                    print(f"RECORD_PREP ERROR: {exc}", flush=True)
+                if aborted() or snapshot()["mode"] != "RECORD_PREP":
+                    recorder.cancel()
+                    with state_lock:
+                        state["record_phase"] = "IDLE"
+                        state["active_target_tag_id"] = None
+                        state["mode"] = "MANUAL"
+                    set_nav_state("MANUAL_IDLE")
+                    time.sleep(0.1)
+                    continue
+                if not docked:
+                    # If close enough to start tag even if settle didn't finish cleanly, allow starting
+                    s_chk = snapshot()
+                    vis_chk = s_chk.get("visible_tags", {}).get(from_tag)
+                    if vis_chk and (time.monotonic() - vis_chk["time"] < 1.5) and vis_chk["distance"] <= STOP_DISTANCE_CM + 18.0:
+                        docked = True
+                if not docked:
+                    send("x")
+                    with state_lock:
+                        state["record_phase"] = "IDLE"
+                        state["active_target_tag_id"] = None
+                        state["mode"] = "MANUAL"
+                        state["record_note"] = f"FAILED TO DOCK TAG {from_tag} (face tag or use REC HERE)"
+                        state["delivery_status"] = f"FAILED_DOCK_START_TAG_{from_tag}"
+                        state["delivery_step"] = f"Could not dock onto Tag {from_tag}; face tag and retry"
+                    set_nav_state("MANUAL_IDLE")
+                    time.sleep(0.1)
+                    continue
+                l_t, r_t = read_ticks(0.4)
+                s2 = snapshot()
+                start_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
+                vis_from = s2.get("visible_tags", {}).get(from_tag)
+                if vis_from and (time.monotonic() - vis_from["time"] < 1.0):
+                    start_yaw = wrap_angle_180(start_yaw - float(vis_from["bearing"]))
+                recorder.start(from_tag, start_yaw, l_t, r_t)
+                if str(from_tag) not in hospital_map.nodes:
+                    hospital_map.upsert_node(from_tag, f"Tag {from_tag}", is_room=(from_tag != 0), dock_yaw=start_yaw)
+                with state_lock:
+                    state["record_phase"] = "RECORDING"
+                    state["record_started_at"] = time.monotonic()
+                    state["record_note"] = ""
+                    state["active_target_tag_id"] = None
+                    state["mode"] = "MANUAL"
+                set_nav_state("MANUAL_IDLE")
+                time.sleep(0.08)
+                continue
+
+            if mode == "RECORD_DOCKING":
+                target_tid = s["record_target_tag"]
+                docked = False
+                try:
+                    if target_tid is not None:
+                        docked = dock_at_tag(int(target_tid), timeout_s=35.0)
+                except Exception as exc:
+                    traceback.print_exc()
+                    print(f"RECORD_DOCKING ERROR: {exc}", flush=True)
+                if aborted() or snapshot()["mode"] != "RECORD_DOCKING":
+                    recorder.cancel()
+                    with state_lock:
+                        state["record_phase"] = "IDLE"
+                        state["active_target_tag_id"] = None
+                        state["mode"] = "MANUAL"
+                    set_nav_state("MANUAL_IDLE")
+                    time.sleep(0.1)
+                    continue
+                l_t, r_t = read_ticks(0.4)
+                s2 = snapshot()
+                end_yaw = float(s2["yaw_deg"]) if s2["yaw_deg"] is not None else 0.0
+                vis_to = s2.get("visible_tags", {}).get(target_tid)
+                if vis_to and (time.monotonic() - vis_to["time"] < 1.0):
+                    end_yaw = wrap_angle_180(end_yaw - float(vis_to["bearing"]))
+                finished = recorder.finish(end_yaw)
+                with state_lock:
+                    state["pending_save_edge"] = finished
+                    state["record_phase"] = "READY_TO_SAVE"
+                    state["record_note"] = "" if docked else f"STOPPED NEAR TAG {target_tid} — READY TO SAVE"
+                    state["active_target_tag_id"] = None
+                    state["mode"] = "MANUAL"
+                set_nav_state("ARRIVED" if docked else "MANUAL_IDLE")
+                time.sleep(0.1)
+                continue
+
+            if mode == "MANUAL":
+                if delivery_abort.is_set():
+                    delivery_abort.clear()
+                was_tracking = False
+                locked_target_yaw = None
+                locked_distance = None
+                with manual_lock:
+                    act = manual_ctrl["action"]
+                    last_t = manual_ctrl["last_time"]
+                    if act != "stop" and (now - last_t > MANUAL_HEARTBEAT_TIMEOUT_S):
+                        manual_ctrl["action"] = "stop"
+                        manual_ctrl["dir"] = 0
+                        manual_ctrl["hold_yaw"] = None
+                        manual_ctrl["last_pwm"] = (0, 0)
+                        send("x")
+                        set_nav_state("MANUAL_IDLE")
+
+                # Auto-dock when a new tag enters frame during Record Mode
+                if (
+                    s["record_phase"] == "RECORDING"
+                    and s["auto_dock_next"]
+                    and recorder.active
+                    and (recorder.total_cm >= AUTO_DOCK_MIN_TRAVEL_CM or (now - s["record_started_at"]) >= 1.5)
+                ):
+                    candidates = [
+                        (tid, vis)
+                        for tid, vis in s.get("visible_tags", {}).items()
+                        if tid != recorder.from_tag
+                        and (now - vis["time"] < TAG_FRESH_S)
+                        and vis["distance"] <= EARLY_TAG_MAX_CM
+                        and (s["tag_streaks"].get(tid, 0) >= 2 or vis.get("side_px", 0) >= 10)
+                    ]
+                    if candidates:
+                        tid, vis = min(candidates, key=lambda item: item[1]["distance"])
                         stop_all_motion()
+                        recorder.pause()
+                        time.sleep(0.20)  # allow braking & camera frame blur to settle before docking
                         with state_lock:
                             state["record_target_tag"] = tid
                             state["active_target_tag_id"] = tid
                             state["record_phase"] = "AUTO_DOCKING"
                             state["mode"] = "RECORD_DOCKING"
-                        print(f"RECORDER: spotted Tag {tid} ({vis['distance']:.0f} cm); locking manual & auto-docking", flush=True)
-                        break
+                        print(
+                            f"RECORDER: spotted Tag {tid} ({vis['distance']:.0f} cm); locking manual & auto-docking",
+                            flush=True,
+                        )
 
-            time.sleep(0.08)
-            continue
+                time.sleep(0.08)
+                continue
 
-        # TAG_FOLLOW mode (classic continuous Tag 0 tracking)
-        tag_age = (now - s["tag_time"]) if s["tag_time"] else 999.0
-        if tag_age >= TAG_FRESH_S and not was_tracking:
-            set_nav_state("WAITING_TAG")
-            if now - last_stop_sent > 0.5:
-                send("x")
-                last_stop_sent = now
-            time.sleep(0.08)
-            continue
+            # TAG_FOLLOW mode (classic continuous Tag 0 tracking)
+            if delivery_abort.is_set():
+                delivery_abort.clear()
+            tag_age = (now - s["tag_time"]) if s["tag_time"] else 999.0
+            if tag_age >= TAG_FRESH_S and not was_tracking:
+                set_nav_state("WAITING_TAG")
+                if now - last_stop_sent > 0.5:
+                    send("x")
+                    last_stop_sent = now
+                time.sleep(0.08)
+                continue
 
-        was_tracking, locked_target_yaw, locked_distance, arrived = run_tag_homing_step(
-            s, now, was_tracking, locked_target_yaw, locked_distance
-        )
-        time.sleep(0.4 if arrived else 0.10)
+            was_tracking, locked_target_yaw, locked_distance, arrived = run_tag_homing_step(
+                s, now, was_tracking, locked_target_yaw, locked_distance
+            )
+            time.sleep(0.4 if arrived else 0.10)
+        except Exception as exc:
+            nav_failsafe("NAV_WORKER", exc)
+            time.sleep(0.5)
 
 
 def monitor_worker():
     last_print = 0.0
     last_encoder_poll = 0.0
+    watchdog_synced = False
     while not camera_stop.is_set():
-        now = time.monotonic()
-        with state_lock:
-            fast_poll = recorder.active or state["mode"] in ("DELIVERING", "RECORD_PREP", "RECORD_DOCKING")
-        poll_interval = 0.2 if fast_poll else 1.0
-        if now - last_encoder_poll >= poll_interval:
-            try:
-                send("e")
-            except Exception:
-                pass
-            last_encoder_poll = now
-        if CONSOLE_DIAGNOSTICS and now - last_print >= STATUS_PRINT_INTERVAL_S:
-            print_diagnostics()
-            last_print = now
-        time.sleep(0.08)
+        try:
+            now = time.monotonic()
+            with state_lock:
+                mode_now = state["mode"]
+                rec_on = recorder.active
+                seen = state["mcu_seen"]
+            if seen and not watchdog_synced:
+                send("h1000")
+                send("w1000")
+                watchdog_synced = True
+            # Never poll encoders during docking; keep Bridge free for motion commands
+            if mode_now not in ("RECORD_PREP", "RECORD_DOCKING"):
+                poll_interval = 0.6 if (rec_on or mode_now == "DELIVERING") else 2.0
+                if now - last_encoder_poll >= poll_interval:
+                    try:
+                        send("e")
+                    except Exception:
+                        pass
+                    last_encoder_poll = now
+            if CONSOLE_DIAGNOSTICS and now - last_print >= STATUS_PRINT_INTERVAL_S:
+                print_diagnostics()
+                last_print = now
+            time.sleep(0.15)
+        except Exception as exc:
+            traceback.print_exc()
+            print(f"MONITOR ERROR: {exc}", flush=True)
+            time.sleep(0.5)
 
 
 def start_app_once():
     global app_started
-    if app_started:
-        return
-    app_started = True
+    with app_start_lock:
+        if app_started:
+            return
+        app_started = True
     print("ROVER APP: starting Hospital Delivery + AprilTag Navigation", flush=True)
     try:
-        send("h20000")
+        send("h1000")
         send("w1000")
         send("x")
     except Exception as exc:

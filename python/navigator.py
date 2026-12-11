@@ -26,7 +26,7 @@ class HospitalMap:
         self.path = path
         self.lock = threading.RLock()
         self.nodes = {}  # str(tag_id) -> {"tag_id": int, "name": str, "is_room": bool, "dock_yaw": float}
-        self.edges = []  # [{"from_tag": int, "to_tag": int, "start_yaw": float, "end_yaw": float, "segments": [...], "auto_reverse": bool}]
+        self.edges = []  # [{"from_tag": int, "to_tag": int, ...}]
         self.load()
 
     def load(self):
@@ -81,6 +81,18 @@ class HospitalMap:
             ]
             self.save()
 
+    @staticmethod
+    def _reverse_segments(segments: list) -> list:
+        """Segments for walking the recorded path backwards."""
+        rev = []
+        for seg in reversed(segments):
+            if int(seg.get("dir", 1)) >= 0:
+                yaw = wrap_angle_180(seg["yaw"] + 180.0)
+            else:
+                yaw = wrap_angle_180(seg["yaw"])
+            rev.append({"cm": seg["cm"], "yaw": round(yaw, 2), "dir": 1})
+        return rev
+
     def upsert_edge(
         self,
         from_tag: int,
@@ -115,22 +127,14 @@ class HospitalMap:
                     self.edges = [
                         e for e in self.edges if not (e["from_tag"] == tt and e["to_tag"] == ft)
                     ]
-                    rev_segments = [
-                        {
-                            "cm": seg["cm"],
-                            "yaw": round(wrap_angle_180(seg["yaw"] + 180.0), 2),
-                            "dir": seg.get("dir", 1),
-                        }
-                        for seg in reversed(segments)
-                    ]
                     self.edges.append(
                         {
                             "from_tag": tt,
                             "to_tag": ft,
                             "start_yaw": round(wrap_angle_180(end_yaw + 180.0), 2),
                             "dock_facing_yaw": round(wrap_angle_180(end_yaw), 2),
-                            "end_yaw": round(wrap_angle_180(start_yaw + 180.0), 2),
-                            "segments": rev_segments,
+                            "end_yaw": round(wrap_angle_180(start_yaw), 2),
+                            "segments": self._reverse_segments(segments),
                             "auto_reverse": True,
                         }
                     )
@@ -186,31 +190,37 @@ class HospitalMap:
 
 
 class PathRecorder:
-    """Records polyline (cm, yaw, dir) segments from encoders + IMU during manual driving."""
+    """Thread-safe recorder for polyline (cm, yaw, dir) segments."""
 
     def __init__(self):
+        self.lock = threading.RLock()
         self.active = False
+        self.paused = False
         self.from_tag = None
         self.start_yaw = 0.0
         self.segments = []
         self.total_cm = 0.0
         self._last_l = None
         self._last_r = None
+        self._last_yaw = None
         self._seg_cm = 0.0
         self._seg_yaw = 0.0
         self._seg_dir = 1
 
     def start(self, from_tag: int, start_yaw: float, left_ticks, right_ticks):
-        self.active = True
-        self.from_tag = int(from_tag)
-        self.start_yaw = wrap_angle_180(start_yaw)
-        self.segments = []
-        self.total_cm = 0.0
-        self._last_l = left_ticks
-        self._last_r = right_ticks
-        self._seg_cm = 0.0
-        self._seg_yaw = self.start_yaw
-        self._seg_dir = 1
+        with self.lock:
+            self.active = True
+            self.paused = False
+            self.from_tag = int(from_tag)
+            self.start_yaw = wrap_angle_180(start_yaw)
+            self.segments = []
+            self.total_cm = 0.0
+            self._last_l = left_ticks
+            self._last_r = right_ticks
+            self._last_yaw = self.start_yaw
+            self._seg_cm = 0.0
+            self._seg_yaw = self.start_yaw
+            self._seg_dir = 1
 
     def _flush_segment(self, force_yaw: float):
         if self._seg_cm >= SEG_FLUSH_MIN_CM:
@@ -225,69 +235,95 @@ class PathRecorder:
 
     def update(self, left_ticks, right_ticks, yaw_deg, drive_dir: int):
         """Update with latest encoder ticks, IMU yaw, and drive direction (+1 fwd, -1 rev, 0 spot turn/idle)."""
-        if not self.active or left_ticks is None or right_ticks is None or yaw_deg is None:
-            return
-        yaw = wrap_angle_180(yaw_deg)
+        with self.lock:
+            if (
+                not self.active
+                or self.paused
+                or left_ticks is None
+                or right_ticks is None
+                or yaw_deg is None
+            ):
+                return
+            yaw = wrap_angle_180(yaw_deg)
+            self._last_yaw = yaw
 
-        if self._last_l is None or self._last_r is None:
+            if self._last_l is None or self._last_r is None:
+                self._last_l = left_ticks
+                self._last_r = right_ticks
+                self._seg_yaw = yaw
+                return
+
+            dl = max(0, left_ticks - self._last_l)
+            dr = max(0, right_ticks - self._last_r)
             self._last_l = left_ticks
             self._last_r = right_ticks
-            self._seg_yaw = yaw
-            return
 
-        dl = max(0, left_ticks - self._last_l)
-        dr = max(0, right_ticks - self._last_r)
-        self._last_l = left_ticks
-        self._last_r = right_ticks
+            if drive_dir == 0:
+                if self._seg_cm >= SEG_FLUSH_MIN_CM and abs(wrap_angle_180(yaw - self._seg_yaw)) >= SEG_MIN_YAW_DEG:
+                    self._flush_segment(self._seg_yaw)
+                    self._seg_yaw = yaw
+                elif self._seg_cm < SEG_FLUSH_MIN_CM:
+                    self._seg_yaw = yaw
+                return
 
-        # Spot turns spin left/right opposite ways; do not count wheel scrub as forward distance.
-        if drive_dir == 0:
-            if self._seg_cm >= SEG_FLUSH_MIN_CM and abs(wrap_angle_180(yaw - self._seg_yaw)) >= SEG_MIN_YAW_DEG:
+            step_cm = ((dl + dr) * 0.5) * CM_PER_TICK
+            if step_cm <= 0.0:
+                return
+
+            if self._seg_cm > 0.0 and drive_dir != self._seg_dir:
                 self._flush_segment(self._seg_yaw)
                 self._seg_yaw = yaw
-            return
 
-        step_cm = ((dl + dr) * 0.5) * CM_PER_TICK
-        if step_cm <= 0.0:
-            return
+            self._seg_dir = drive_dir
+            self._seg_cm += step_cm
+            self.total_cm += step_cm
 
-        if self._seg_cm > 0.0 and drive_dir != self._seg_dir:
-            self._flush_segment(self._seg_yaw)
-            self._seg_yaw = yaw
+            yaw_delta = abs(wrap_angle_180(yaw - self._seg_yaw))
+            if self._seg_cm >= SEG_MIN_DIST_CM or yaw_delta >= SEG_MIN_YAW_DEG:
+                self._flush_segment(yaw)
+                self._seg_yaw = yaw
 
-        self._seg_dir = drive_dir
-        self._seg_cm += step_cm
-        self.total_cm += step_cm
-
-        yaw_delta = abs(wrap_angle_180(yaw - self._seg_yaw))
-        if self._seg_cm >= SEG_MIN_DIST_CM or yaw_delta >= SEG_MIN_YAW_DEG:
-            self._flush_segment(yaw)
-            self._seg_yaw = yaw
+    def pause(self):
+        """Stop collecting when auto-docking starts while keeping recorded segments."""
+        with self.lock:
+            if not self.active or self.paused:
+                return
+            if self._last_yaw is not None:
+                self._flush_segment(self._last_yaw)
+            self.paused = True
 
     def finish(self, end_yaw: float):
-        if not self.active:
-            return None
-        self._flush_segment(end_yaw)
-        result = {
-            "from_tag": self.from_tag,
-            "start_yaw": self.start_yaw,
-            "end_yaw": wrap_angle_180(end_yaw),
-            "segments": list(self.segments),
-        }
-        self.active = False
-        return result
+        with self.lock:
+            if not self.active:
+                return None
+            if not self.paused:
+                heading = self._last_yaw if self._last_yaw is not None else end_yaw
+                self._flush_segment(heading)
+            result = {
+                "from_tag": self.from_tag,
+                "start_yaw": self.start_yaw,
+                "end_yaw": wrap_angle_180(end_yaw),
+                "segments": list(self.segments),
+            }
+            self.active = False
+            self.paused = False
+            return result
 
     def cancel(self):
-        self.active = False
-        self.segments = []
-        self.total_cm = 0.0
-        self._seg_cm = 0.0
+        with self.lock:
+            self.active = False
+            self.paused = False
+            self.segments = []
+            self.total_cm = 0.0
+            self._seg_cm = 0.0
 
     def status(self):
-        return {
-            "active": self.active,
-            "from_tag": self.from_tag,
-            "segments_count": len(self.segments),
-            "pending_cm": round(self._seg_cm, 1),
-            "total_cm": round(self.total_cm, 1),
-        }
+        with self.lock:
+            return {
+                "active": self.active,
+                "paused": self.paused,
+                "from_tag": self.from_tag,
+                "segments_count": len(self.segments),
+                "pending_cm": round(self._seg_cm, 1),
+                "total_cm": round(self.total_cm, 1),
+            }

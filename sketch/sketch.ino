@@ -35,16 +35,9 @@ static const uint8_t ENCODER_RIGHT_PIN = A3;
 
 static const uint8_t LOCK_SERVO_PIN = A4;
 
-// Motor driver supply relay (optocoupler channel 1)
-static const uint8_t MOTOR_RELAY_PIN = A0;
-
 // -------------------- CONFIGURATION --------------------
 
 static const uint32_t DEFAULT_COMMAND_TIMEOUT_MS = 700;
-
-static const bool MOTOR_RELAY_ACTIVE_LOW = true;
-static const uint32_t MOTOR_RELAY_POWERUP_MS = 40;
-static const uint32_t MOTOR_RELAY_OFF_DELAY_MS = 5000UL;
 
 static const uint32_t ECHO_TIMEOUT_US = 10000UL;
 static const uint32_t SONAR_STEP_MS = 30;
@@ -62,7 +55,7 @@ static const int CLEAR_DISTANCE_CM = 300;
 static const int MAX_PWM = 255;
 
 static const float REVERSE_LEFT_FACTOR = 1.00f;
-static const float REVERSE_RIGHT_FACTOR = 0.90f;
+static const float REVERSE_RIGHT_FACTOR = 1.00f;
 
 static const int LOCK_ANGLE = 10;
 static const int UNLOCK_ANGLE = 100;
@@ -70,30 +63,31 @@ static const uint32_t LOCK_MOVE_MS = 700;
 
 // -------------------- DRIVE CONFIGURATION --------------------
 
-static const float HEADING_KP = 5.0f;
+static const float HEADING_KP = 6.5f;
 static const float HEADING_KD = 0.4f;
 
-// Calmer approach speed with launch boost to break static friction from halt
-static const int DRIVE_PWM_MAX = 135;
-static const int DRIVE_PWM_MIN = 110;
-static const int DRIVE_LAUNCH_PWM = 185;
-static const float DRIVE_LAUNCH_CM = 3.0f;
+// Exact 150 forward/backward autonomous cruise for TB6612FNG
+static const int DRIVE_PWM_MAX = 150;
+static const int DRIVE_PWM_MIN = 150;
+static const int DRIVE_LAUNCH_PWM = 150;
+static const float DRIVE_LAUNCH_CM = 0.0f;
 
 static const float DRIVE_RAMP_DOWN_CM = 25.0f;
 
 // Stop autonomous drive when remaining distance reaches this value.
-static const float DRIVE_STOP_LEAD_CM = 10.0f;
+static const float DRIVE_STOP_LEAD_CM = 5.0f;
 
-static const uint32_t DRIVE_STALL_CHECK_MS = 1500;
-static const float DRIVE_STALL_MIN_CM = 2.0f;
+static const uint32_t DRIVE_PROGRESS_WINDOW_MS = 1500;
+static const float DRIVE_PROGRESS_MIN_CM = 1.0f;
 static const uint32_t DRIVE_TIMEOUT_MS = 60000;
 static const uint32_t DRIVE_IMU_STALE_MS = 300;
+static const uint32_t DRIVE_CMD_TIMEOUT_MS = 1200;
 
 // -------------------- TURN CONFIGURATION --------------------
 
 static const int8_t LEFT_TURN_YAW_SIGN = +1;
 
-// Hard-turn PWMs tuned for heavier rover chassis
+// Full-power PWMs for heavy rover chassis
 static const int TURN_PWM_FAST = 255;
 static const int TURN_PWM_MEDIUM = 255;
 static const int TURN_PWM_SLOW = 255;
@@ -106,15 +100,15 @@ static const float TURN_MIN_BRAKE_DEG = 1.0f;
 
 static const int TURN_PWM_BRAKE = 255;
 static const uint32_t TURN_BRAKE_MS = 80;
-static const uint32_t TURN_SETTLE_MS = 350;
+static const uint32_t TURN_SETTLE_MS = 150;
 
-static const float TURN_TOLERANCE_DEG = 1.5f;
-static const uint8_t TURN_MAX_NUDGES = 4;
+static const float TURN_TOLERANCE_DEG = 2.5f;
+static const uint8_t TURN_MAX_NUDGES = 2;
 static const int TURN_PWM_NUDGE = 255;
 static const float TURN_NUDGE_LEAD_S = 0.10f;
-static const uint32_t TURN_NUDGE_MAX_MS = 350;
+static const uint32_t TURN_NUDGE_MAX_MS = 300;
 
-static const uint32_t TURN_TIMEOUT_MS = 6000;
+static const uint32_t TURN_TIMEOUT_MS = 2500;
 static const uint32_t TURN_IMU_STALE_MS = 150;
 
 // -------------------- MPU6500 REGISTERS --------------------
@@ -188,9 +182,6 @@ int requestedRight = 0;
 int appliedLeft = 0;
 int appliedRight = 0;
 
-bool motorPowerOn = false;
-uint32_t lastMotorActiveMs = 0;
-
 int centerDistanceCm = CLEAR_DISTANCE_CM;
 int leftDistanceCm = CLEAR_DISTANCE_CM;
 int rightDistanceCm = CLEAR_DISTANCE_CM;
@@ -238,12 +229,17 @@ uint16_t imuRecoverTotal = 0;
 // -------------------- DRIVE STATE --------------------
 
 bool driveActive = false;
+bool driveHostWatchdog = false;
 float driveTargetCm = 0.0f;
 float driveHoldYaw = 0.0f;
 
 uint32_t driveL0 = 0;
 uint32_t driveR0 = 0;
 uint32_t driveStartedMs = 0;
+uint32_t lastDriveCmdMs = 0;
+float driveProgressCm = 0.0f;
+uint32_t driveProgressMs = 0;
+uint32_t lastBlockedMsgMs = 0;
 
 // -------------------- TURN STATE --------------------
 
@@ -316,36 +312,6 @@ void reportEncoderTicks() {
 // MOTOR CONTROL
 // ============================================================
 
-void setMotorRelay(bool on) {
-  bool pinLevel = MOTOR_RELAY_ACTIVE_LOW ? !on : on;
-  digitalWrite(MOTOR_RELAY_PIN, pinLevel ? HIGH : LOW);
-  if (motorPowerOn != on) {
-    Host.println(on ? "iRELAY,ON" : "iRELAY,OFF");
-  }
-  motorPowerOn = on;
-}
-
-void ensureMotorPowerOn() {
-  lastMotorActiveMs = millis();
-  if (!motorPowerOn) {
-    setMotorRelay(true);
-    delay(MOTOR_RELAY_POWERUP_MS);
-  }
-}
-
-void updateMotorRelay() {
-  if (!motorPowerOn) return;
-
-  if (appliedLeft != 0 || appliedRight != 0 || turnActive || driveActive) {
-    lastMotorActiveMs = millis();
-    return;
-  }
-
-  if (millis() - lastMotorActiveMs >= MOTOR_RELAY_OFF_DELAY_MS) {
-    setMotorRelay(false);
-  }
-}
-
 void stopMotors() {
   analogWrite(ENA, 0);
   analogWrite(ENB, 0);
@@ -397,7 +363,7 @@ void applyMotorCommands(int left, int right) {
   left = constrain(left, -MAX_PWM, MAX_PWM);
   right = constrain(right, -MAX_PWM, MAX_PWM);
 
-  if (left > 0 || right > 0) {
+  if (driveActive && (left > 0 || right > 0)) {
     if (sensorDataReady && centerBlocked) {
       if (left > 0) left = 0;
       if (right > 0) right = 0;
@@ -410,10 +376,6 @@ void applyMotorCommands(int left, int right) {
   left = constrain(left, -MAX_PWM, MAX_PWM);
   right = constrain(right, -MAX_PWM, MAX_PWM);
 
-  if (left != 0 || right != 0) {
-    ensureMotorPowerOn();
-  }
-
   setOneSide(left, IN1, IN2, ENA);
   setOneSide(right, IN3, IN4, ENB);
 
@@ -423,10 +385,6 @@ void applyMotorCommands(int left, int right) {
 
 void applyTurnPivot(int physicalDirection, int pwm) {
   pwm = constrain(pwm, 0, MAX_PWM);
-
-  if (pwm > 0) {
-    ensureMotorPowerOn();
-  }
 
   if (physicalDirection > 0) {
     setOneSide(-pwm, IN1, IN2, ENA);
@@ -808,6 +766,7 @@ void finishDrive(const char *reason) {
   stopMotors();
 
   driveActive = false;
+  driveHostWatchdog = false;
   requestedLeft = 0;
   requestedRight = 0;
 
@@ -817,6 +776,50 @@ void finishDrive(const char *reason) {
   Host.print(driveDistanceCm(), 1);
   Host.print(',');
   Host.println(yawAngle, 2);
+}
+
+bool driveRefusedBlocked(uint32_t now) {
+  if (!(sensorDataReady && centerBlocked)) return false;
+
+  if (driveActive) {
+    finishDrive("BLOCKED");
+    return true;
+  }
+
+  stopMotors();
+  requestedLeft = 0;
+  requestedRight = 0;
+
+  if (now - lastBlockedMsgMs > 500) {
+    lastBlockedMsgMs = now;
+    Host.print("dDONE,BLOCKED,0.0,");
+    Host.println(yawAngle, 2);
+  }
+  return true;
+}
+
+void beginDriveCommon(float cm, float holdYaw, bool watchdog) {
+  noInterrupts();
+  driveL0 = leftTotal;
+  driveR0 = rightTotal;
+  interrupts();
+
+  uint32_t now = millis();
+  driveTargetCm = cm;
+  driveHoldYaw = wrapAngle180(holdYaw);
+  driveStartedMs = now;
+  lastDriveCmdMs = now;
+  driveProgressCm = 0.0f;
+  driveProgressMs = now;
+  driveHostWatchdog = watchdog;
+
+  requestedLeft = 0;
+  requestedRight = 0;
+
+  driveActive = true;
+
+  Host.print("dSTART,");
+  Host.println(cm, 1);
 }
 
 void startDrive(float cm) {
@@ -835,23 +838,8 @@ void startDrive(float cm) {
     return;
   }
 
-  noInterrupts();
-  driveL0 = leftTotal;
-  driveR0 = rightTotal;
-  interrupts();
-
-  driveTargetCm = cm;
-  driveHoldYaw = yawAngle;
-  driveStartedMs = millis();
-
-  requestedLeft = 0;
-  requestedRight = 0;
-
-  driveActive = true;
-  ensureMotorPowerOn();
-
-  Host.print("dSTART,");
-  Host.println(cm, 1);
+  if (driveRefusedBlocked(millis())) return;
+  beginDriveCommon(cm, yawAngle, false);
 }
 
 void guideDrive(float cm, float targetYaw) {
@@ -870,28 +858,17 @@ void guideDrive(float cm, float targetYaw) {
     return;
   }
 
+  uint32_t now = millis();
+  if (driveRefusedBlocked(now)) return;
+
   if (!driveActive) {
-    noInterrupts();
-    driveL0 = leftTotal;
-    driveR0 = rightTotal;
-    interrupts();
-
-    driveTargetCm = cm;
-    driveHoldYaw = wrapAngle180(targetYaw);
-    driveStartedMs = millis();
-
-    requestedLeft = 0;
-    requestedRight = 0;
-
-    driveActive = true;
-    ensureMotorPowerOn();
-
-    Host.print("dSTART,");
-    Host.println(cm, 1);
+    beginDriveCommon(cm, targetYaw, true);
   }
   else {
     driveTargetCm = driveDistanceCm() + cm;
     driveHoldYaw = wrapAngle180(targetYaw);
+    lastDriveCmdMs = now;
+    driveHostWatchdog = true;
   }
 }
 
@@ -919,8 +896,17 @@ void updateDrive() {
     return;
   }
 
-  if (now - driveStartedMs > DRIVE_STALL_CHECK_MS &&
-      dist < DRIVE_STALL_MIN_CM) {
+  if (driveHostWatchdog &&
+      (now - lastDriveCmdMs > DRIVE_CMD_TIMEOUT_MS)) {
+    finishDrive("CMD_TIMEOUT");
+    return;
+  }
+
+  if (dist >= driveProgressCm + DRIVE_PROGRESS_MIN_CM) {
+    driveProgressCm = dist;
+    driveProgressMs = now;
+  }
+  else if (now - driveProgressMs > DRIVE_PROGRESS_WINDOW_MS) {
     finishDrive("STALLED");
     return;
   }
@@ -1025,7 +1011,6 @@ void startTurn(int physicalDirection, float degrees) {
 
   turnPhase = TURN_ROTATING;
   turnActive = true;
-  ensureMotorPowerOn();
 
   Host.print("tSTART,");
   Host.print((turnDirection > 0) ? "LEFT," : "RIGHT,");
@@ -1533,6 +1518,11 @@ void reportTelemetry() {
   uint8_t state =
     turnActive ? 1 : (driveActive ? 2 : 0);
 
+  noInterrupts();
+  uint32_t lt = leftTotal;
+  uint32_t rt = rightTotal;
+  interrupts();
+
   Host.print("o,");
   Host.print(driveActive ? driveDistanceCm() : 0.0f, 1);
   Host.print(',');
@@ -1548,7 +1538,9 @@ void reportTelemetry() {
   Host.print(',');
   Host.print(imuReady ? 1 : 0);
   Host.print(',');
-  Host.println(motorPowerOn ? 1 : 0);
+  Host.print(lt);
+  Host.print(',');
+  Host.println(rt);
 }
 
 void reportWheelRPM() {
@@ -1623,9 +1615,6 @@ void setup() {
   pinMode(ENA, OUTPUT);
   pinMode(ENB, OUTPUT);
 
-  pinMode(MOTOR_RELAY_PIN, OUTPUT);
-  setMotorRelay(false);
-
   pinMode(ENCODER_LEFT_PIN, INPUT);
   pinMode(ENCODER_RIGHT_PIN, INPUT);
 
@@ -1679,7 +1668,6 @@ void loop() {
   updateTurnController();
   updateDrive();
   updateCommandWatchdog();
-  updateMotorRelay();
   updateLock();
 
   reportTelemetry();
