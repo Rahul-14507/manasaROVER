@@ -1,6 +1,6 @@
 name: rover
 description: ""
 ports:
-  - 8080
+- 8080
 bricks: []
 icon: 🚑

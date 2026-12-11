@@ -1,6 +1,6 @@
 profiles:
   default:
-    fqbn:
+    fqbn: 
     platforms:
       - platform: arduino:zephyr
     libraries:

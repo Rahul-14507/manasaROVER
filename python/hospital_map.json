@@ -1,0 +1,54 @@
+{
+  "nodes": {
+    "0": {
+      "tag_id": 0,
+      "name": "Pharmacy Base",
+      "is_room": false,
+      "dock_yaw": 0.0
+    },
+    "1": {
+      "tag_id": 1,
+      "name": "Bathroom",
+      "is_room": true,
+      "dock_yaw": -4.69
+    }
+  },
+  "edges": [
+    {
+      "from_tag": 0,
+      "to_tag": 1,
+      "start_yaw": 2.62,
+      "dock_facing_yaw": 2.62,
+      "spot_yaw": -15.94,
+      "end_yaw": -4.69,
+      "turn_side": "R",
+      "net_turn_deg": -18.55,
+      "segments": [
+        {
+          "cm": 30.1,
+          "yaw": 1.11,
+          "dir": 1
+        }
+      ],
+      "auto_reverse": false
+    },
+    {
+      "from_tag": 1,
+      "to_tag": 0,
+      "start_yaw": 175.31,
+      "dock_facing_yaw": -4.69,
+      "spot_yaw": 2.62,
+      "end_yaw": 2.62,
+      "turn_side": "R",
+      "net_turn_deg": -178.49,
+      "segments": [
+        {
+          "cm": 30.1,
+          "yaw": -178.89,
+          "dir": 1
+        }
+      ],
+      "auto_reverse": true
+    }
+  ]
+}
