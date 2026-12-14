@@ -1,0 +1,62 @@
+[
+  {
+    "id": "MED01",
+    "name": "Paracetamol 500mg",
+    "category": "Analgesic",
+    "unit": "Strip (10 tabs)"
+  },
+  {
+    "id": "MED02",
+    "name": "Amoxicillin 500mg",
+    "category": "Antibiotic",
+    "unit": "Strip (10 caps)"
+  },
+  {
+    "id": "MED03",
+    "name": "Normal Saline 0.9%",
+    "category": "IV Fluid",
+    "unit": "500 ml Bottle"
+  },
+  {
+    "id": "MED04",
+    "name": "Ringer Lactate",
+    "category": "IV Fluid",
+    "unit": "500 ml Bottle"
+  },
+  {
+    "id": "MED05",
+    "name": "Ondansetron 4mg",
+    "category": "Antiemetic",
+    "unit": "Ampoule (2 ml)"
+  },
+  {
+    "id": "MED06",
+    "name": "Insulin Regular",
+    "category": "Endocrine",
+    "unit": "10 ml Vial"
+  },
+  {
+    "id": "MED07",
+    "name": "Disposable Syringe 5ml",
+    "category": "Consumable",
+    "unit": "Pack of 5"
+  },
+  {
+    "id": "MED08",
+    "name": "Sterile Gauze & Bandage",
+    "category": "Dressing",
+    "unit": "Sterile Pack"
+  },
+  {
+    "id": "MED09",
+    "name": "ORS Electrolyte Sachet",
+    "category": "Hydration",
+    "unit": "Pack of 5"
+  },
+  {
+    "id": "MED10",
+    "name": "Surgical Gloves (M)",
+    "category": "PPE",
+    "unit": "Sterile Pair"
+  }
+]

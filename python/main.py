@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 from arduino.app_utils import App, Bridge
@@ -26,6 +27,13 @@ from navigator import (
     PathRecorder,
     simplify_segments,
     wrap_angle_180,
+)
+from pharmacy import (
+    ESP32BoxClient,
+    MedicineCatalog,
+    NURSE_HTML,
+    NurseRegistry,
+    OrderManager,
 )
 
 # ------------------------- CONFIG -------------------------
@@ -71,7 +79,11 @@ SEG_NO_PROGRESS_S = 5.0
 EARLY_TAG_MAX_CM = 400.0
 FINAL_DONE_TOL_CM = 5.0
 
-MAP_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hospital_map.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MAP_PATH = os.path.join(BASE_DIR, "hospital_map.json")
+NURSES_PATH = os.path.join(BASE_DIR, "nurses.json")
+INVENTORY_PATH = os.path.join(BASE_DIR, "inventory.json")
+BOX_CONFIG_PATH = os.path.join(BASE_DIR, "box_config.json")
 
 # ------------------------- SHARED STATE -------------------------
 state_lock = threading.RLock()
@@ -81,6 +93,10 @@ command_events = queue.Queue()
 
 hospital_map = HospitalMap(MAP_PATH)
 recorder = PathRecorder()
+esp32_box = ESP32BoxClient(BOX_CONFIG_PATH)
+nurse_registry = NurseRegistry(NURSES_PATH)
+med_catalog = MedicineCatalog(INVENTORY_PATH)
+order_mgr = OrderManager()
 
 delivery_abort = threading.Event()
 
@@ -289,6 +305,9 @@ def status_payload():
         if (now - v["time"]) < 1.0
     ]
     vis_list.sort(key=lambda x: x["distance"])
+    esp_snap = esp32_box.snapshot()
+    if esp_snap["online"]:
+        s["lock_locked"] = bool(esp_snap.get("locked", True))
     s.update(
         {
             "telemetry_age_s": tele_age,
@@ -302,6 +321,9 @@ def status_payload():
             "visible_tags_list": vis_list,
             "recording": recorder.status(),
             "map": hospital_map.summary(),
+            "esp32": esp_snap,
+            "active_order": order_mgr.public_active(),
+            "order_history": order_mgr.public_history()[:5],
         }
     )
     return s
@@ -1068,6 +1090,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <span id="pill-imu" class="pill"><span class="led"></span>IMU: --</span>
       <span id="pill-cam" class="pill"><span class="led"></span>CAM: --</span>
       <span id="pill-lock" class="pill"><span class="led"></span>BOX: --</span>
+      <span id="pill-bay" class="pill"><span class="led"></span>BAY: --</span>
+      <a href="/nurse" style="color:#7dd3fc; text-decoration:none; font-size:0.74rem; font-weight:700; padding:4px 10px; border:1px solid #0369a1; border-radius:6px; background:#0c4a6e33;">NURSE PORTAL</a>
     </div>
   </div>
 
@@ -1145,6 +1169,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <select id="deliver_dest" style="min-width:145px;"></select>
             <button id="btn_deliver" class="btn-go" onclick="ack(this); dispatchDelivery()">DELIVER</button>
             <button id="btn_return" class="btn-blue" onclick="ack(this); dispatchReturn()">RETURN (0)</button>
+          </div>
+        </div>
+
+        <div class="banner" id="bay_panel">
+          <div style="flex:1; min-width:200px;">
+            <span class="small">SMART BAY (ESP32):</span>
+            <strong id="bay_order_summary">No active nurse order</strong>
+            <div class="small" id="bay_uid_note"></div>
+          </div>
+          <div class="row" style="margin-top:0;">
+            <input type="text" id="esp32_url" placeholder="http://rover-box.local" style="width:170px;" />
+            <button onclick="ack(this); saveEsp32Url()">SET BAY URL</button>
+            <button id="btn_ord_dispatch" class="btn-amber" style="display:none;" onclick="ack(this); dispatchActiveOrder()">LOCK &amp; DISPATCH</button>
+            <button id="btn_ord_done" class="btn-go" style="display:none;" onclick="ack(this); completeActivePickup()">DONE &amp; RETURN</button>
+            <button id="btn_ord_cancel" class="btn-stop" style="display:none;" onclick="ack(this); cancelActiveOrder()">CANCEL</button>
           </div>
         </div>
       </div>
@@ -1408,6 +1447,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!res.ok) alert(res.error || "Cannot start Tag 0 docking");
     }
 
+    let esp32UrlInit = false;
+    async function saveEsp32Url() {
+      const url = document.getElementById("esp32_url").value.trim();
+      const res = await postApi("/api/esp32/config", { url }, 3000);
+      if (!res.ok) alert(res.error || "Failed to reach ESP32 at " + url);
+    }
+    async function dispatchActiveOrder() {
+      const res = await postApi("/api/orders/dispatch", {}, 3000);
+      if (!res.ok) alert(res.error || "Failed to dispatch order");
+    }
+    async function completeActivePickup() {
+      const res = await postApi("/api/orders/complete_pickup", {}, 3000);
+      if (!res.ok) alert(res.error || "Failed to complete pickup");
+    }
+    async function cancelActiveOrder() {
+      if (!confirm("Cancel the active medicine order?")) return;
+      await postApi("/api/orders/cancel", {}, 3000);
+    }
+
     async function startRec() {
       const res = await postApi("/api/record/start", { from_tag: 0, skip_dock: true });
       if (!res.ok) alert(res.error || "Cannot start recording");
@@ -1516,6 +1574,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         setPill("pill-cam", `CAM: ${d.camera_ok ? "LIVE" : "DOWN"}`, d.camera_ok ? "ok" : "bad");
         setPill("pill-lock", `BOX: ${d.lock_locked ? "LOCKED" : "UNLOCKED"}`, d.lock_locked ? "ok" : "warn");
 
+        const esp = d.esp32 || {};
+        setPill("pill-bay", esp.online ? `BAY: ${esp.state}` : "BAY: OFFLINE", esp.online ? "ok" : "bad");
+        const urlInp = document.getElementById("esp32_url");
+        if (!esp32UrlInit && esp.base_url && document.activeElement !== urlInp) {
+          urlInp.value = esp.base_url;
+          esp32UrlInit = true;
+        }
+        const ord = d.active_order;
+        const orderBusy = Boolean(ord);
+        document.getElementById("btn_ord_dispatch").style.display = (ord && ord.phase === "PHARMACY_LOAD") ? "inline-block" : "none";
+        document.getElementById("btn_ord_done").style.display = (ord && ord.phase === "OPEN_PICKUP") ? "inline-block" : "none";
+        document.getElementById("btn_ord_cancel").style.display = ord ? "inline-block" : "none";
+        document.getElementById("bay_order_summary").textContent = ord
+          ? `${ord.order_id} [${ord.phase}] - ${ord.emp_id} -> ${ord.dest_name}`
+          : "No active nurse order (Open /nurse to order)";
+        document.getElementById("bay_uid_note").textContent = esp.online
+          ? `ESP32 ${esp.base_url} | Last UID: ${esp.last_uid || "--"}`
+          : `ESP32 unreachable (${esp.base_url})`;
+
         document.getElementById("btn_lock").classList.toggle("is-active", Boolean(d.lock_locked));
         document.getElementById("btn_unlock").classList.toggle("is-active", !d.lock_locked);
 
@@ -1528,19 +1605,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const recBusy = recPhase !== "IDLE";
         const isDocked0 = Boolean(d.docked_tag0);
         const isDelivering = d.mode === "DELIVERING";
-        const isAutoDock = d.mode === "DOCKING_0" || d.mode === "RECORD_DOCKING" || recPhase === "DOCKING_0" || recPhase === "AUTO_DOCKING";
+        const isAutoDock = d.mode === "DOCKING_0" || d.mode === "RECORD_DOCKING" || d.mode === "ORDER_BASE_DOCK" || recPhase === "DOCKING_0" || recPhase === "AUTO_DOCKING";
         const hasRooms = (d.map?.nodes || []).some((n) => n.is_room || n.tag_id !== 0);
 
-        // Mutual exclusion across DOCK (Tag 0), REC, and DELIVER
-        document.getElementById("btn_dock0").disabled = isDelivering || isAutoDock || recBusy || isDocked0;
+        // Mutual exclusion across DOCK (Tag 0), REC, DELIVER, and Nurse Orders
+        document.getElementById("btn_dock0").disabled = isDelivering || isAutoDock || recBusy || isDocked0 || orderBusy;
         document.getElementById("btn_dock0").classList.toggle("is-active", isDocked0 || recPhase === "DOCKING_0");
-        document.getElementById("btn_rec_start").disabled = isDelivering || isAutoDock || recBusy || !isDocked0;
+        document.getElementById("btn_rec_start").disabled = isDelivering || isAutoDock || recBusy || !isDocked0 || orderBusy;
         document.getElementById("btn_rec_start").style.display = recPhase === "RECORDING" || recPhase === "AUTO_DOCKING" || recPhase === "READY_TO_SAVE" ? "none" : "inline-block";
         document.getElementById("btn_rec_cancel").style.display = recPhase === "RECORDING" || recPhase === "AUTO_DOCKING" || recPhase === "READY_TO_SAVE" ? "inline-block" : "none";
-        document.getElementById("btn_deliver").disabled = isDelivering || isAutoDock || recBusy || !hasRooms;
-        document.getElementById("btn_return").disabled = isDelivering || isAutoDock || recBusy || !hasRooms;
+        document.getElementById("btn_deliver").disabled = isDelivering || isAutoDock || recBusy || !hasRooms || orderBusy;
+        document.getElementById("btn_return").disabled = isDelivering || isAutoDock || recBusy || !hasRooms || orderBusy;
 
-        manualAllowed = d.mode === "MANUAL" && !isAutoDock && !isDelivering;
+        manualAllowed = d.mode === "MANUAL" && !isAutoDock && !isDelivering && !orderBusy;
         document.getElementById("joy_left").classList.toggle("locked", !manualAllowed);
         document.getElementById("joy_right").classList.toggle("locked", !manualAllowed);
         document.querySelectorAll(".manual-btn").forEach((b) => { b.disabled = !manualAllowed; });
@@ -1646,6 +1723,79 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 """
 
 
+def start_order_transit():
+    with order_mgr.lock:
+        ord_now = order_mgr.get_active()
+        if not ord_now or ord_now["phase"] != "PHARMACY_LOAD":
+            return False, "Order is not awaiting pharmacy dispatch"
+        dest_tag = int(ord_now["dest_tag"])
+        path = hospital_map.find_path(0, dest_tag)
+        if not path:
+            return False, f"No recorded route from Tag 0 to Tag {dest_tag}"
+        order_mgr.update(phase="TRANSIT", note=f"Delivering to {ord_now['dest_name']}")
+
+    esp32_box.lock()
+    delivery_abort.clear()
+    with state_lock:
+        state["lock_locked"] = True
+        state["docked_tag0"] = False
+        state["delivery_dest_tag"] = dest_tag
+        state["delivery_path"] = path
+        state["delivery_status"] = "STARTING"
+        state["delivery_step"] = f"{ord_now['order_id']}: Tag 0 -> {ord_now['dest_name']}"
+        state["mode"] = "DELIVERING"
+    return True, "Dispatched"
+
+
+def start_order_return():
+    with order_mgr.lock:
+        ord_now = order_mgr.get_active()
+        if not ord_now or ord_now["phase"] not in ("OPEN_PICKUP", "AWAITING_PICKUP"):
+            return False, "Order is not at pickup stage"
+        dest_tag = int(ord_now["dest_tag"])
+        ret_path = hospital_map.find_path(dest_tag, 0)
+        if ret_path:
+            order_mgr.update(phase="RETURNING", note=f"Returning from {ord_now['dest_name']} to Tag 0")
+        else:
+            order_mgr.finish("COMPLETED", f"Delivered to {ord_now['dest_name']} (no return route)")
+
+    esp32_box.lock()
+    if not ret_path:
+        esp32_box.reset()
+        with state_lock:
+            state["lock_locked"] = True
+            state["delivery_status"] = "ORDER_COMPLETED"
+            state["delivery_step"] = "Completed (no return route to Tag 0)"
+            state["mode"] = "MANUAL"
+        return True, "Completed (no return route)"
+    delivery_abort.clear()
+    with state_lock:
+        state["lock_locked"] = True
+        state["delivery_dest_tag"] = 0
+        state["delivery_path"] = ret_path
+        state["delivery_status"] = "RETURNING_BASE"
+        state["delivery_step"] = f"{ord_now['order_id']}: Returning to Tag 0"
+        state["mode"] = "DELIVERING"
+    return True, "Returning to Base"
+
+
+def cancel_active_order(reason: str = "Cancelled by operator"):
+    ord_now = order_mgr.get_active()
+    if not ord_now:
+        return
+    delivery_abort.set()
+    stop_all_motion()
+    esp32_box.reset()
+    order_mgr.finish("CANCELLED", reason)
+    with state_lock:
+        state["lock_locked"] = True
+        state["delivery_status"] = "IDLE"
+        state["delivery_step"] = ""
+        state["active_target_tag_id"] = None
+        state["mode"] = "MANUAL"
+    set_nav_state("MANUAL_IDLE")
+
+
 class StreamHandler(BaseHTTPRequestHandler):
     def _send_json(self, code: int, obj: dict):
         body = json.dumps(obj, default=str).encode("utf-8")
@@ -1697,6 +1847,9 @@ class StreamHandler(BaseHTTPRequestHandler):
                 return
             delivery_abort.set()
             stop_all_motion()
+            if order_mgr.get_active() is not None:
+                esp32_box.reset()
+                order_mgr.finish("CANCELLED", "Aborted by emergency stop / mode change")
             with state_lock:
                 recorder.cancel()
                 state["record_phase"] = "IDLE"
@@ -1743,10 +1896,123 @@ class StreamHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/lock":
             lock = bool(data.get("lock", True))
+            esp_ok, _ = esp32_box.lock() if lock else esp32_box.unlock()
             send("kL" if lock else "kU")
             with state_lock:
                 state["lock_locked"] = lock
-            self._send_json(200, {"ok": True, "lock_locked": lock})
+            self._send_json(200, {"ok": True, "lock_locked": lock, "esp32_ok": esp_ok})
+            return
+
+        if self.path == "/api/esp32/config":
+            url = esp32_box.set_url(str(data.get("url", "")))
+            ok, st = esp32_box.fetch_status()
+            self._send_json(200 if ok else 502, {"ok": ok, "base_url": url, "status": st})
+            return
+
+        if self.path == "/api/nurses/register_tap":
+            emp_id = str(data.get("emp_id", "")).strip()
+            name = str(data.get("name", "")).strip()
+            uid = str(data.get("nfc_uid", "")).strip().upper()
+            if not uid:
+                ok_st, st = esp32_box.fetch_status()
+                if not ok_st:
+                    self._send_json(502, {"ok": False, "error": "ESP32 bay is offline — cannot read tapped NFC card"})
+                    return
+                uid = str(st.get("last_uid") or "").strip().upper()
+                age_ms = st.get("last_uid_age_ms", 999999)
+                if not uid or age_ms > 25000:
+                    self._send_json(400, {"ok": False, "error": "Tap NFC card on the rover ESP32 reader first, then click Register"})
+                    return
+            ok_reg, msg, nurse = nurse_registry.register(emp_id, name, uid)
+            self._send_json(200 if ok_reg else 400, {"ok": ok_reg, "message": msg, "error": msg, "nurse": nurse})
+            return
+
+        if self.path == "/api/nurses/delete":
+            removed = nurse_registry.delete(str(data.get("emp_id", "")))
+            self._send_json(200, {"ok": removed})
+            return
+
+        if self.path == "/api/orders/create":
+            emp_id = str(data.get("emp_id", "")).strip().upper()
+            if not emp_id:
+                self._send_json(400, {"ok": False, "error": "Employee ID is required"})
+                return
+            items = data.get("items") or []
+            if not items:
+                self._send_json(400, {"ok": False, "error": "Select at least one medicine item"})
+                return
+            if data.get("dest_tag") is None:
+                self._send_json(400, {"ok": False, "error": "Delivery room is required"})
+                return
+            dest_tag = int(data.get("dest_tag"))
+            if dest_tag == 0:
+                self._send_json(400, {"ok": False, "error": "Select a patient room (not Tag 0)"})
+                return
+            if order_mgr.get_active() is not None:
+                self._send_json(400, {"ok": False, "error": "An order is already in progress"})
+                return
+            s = snapshot()
+            if s["mode"] != "MANUAL" or s["record_phase"] != "IDLE":
+                self._send_json(400, {"ok": False, "error": "Rover is currently busy"})
+                return
+            path = hospital_map.find_path(0, dest_tag)
+            if not path:
+                self._send_json(400, {"ok": False, "error": f"No recorded route from Tag 0 to Tag {dest_tag}"})
+                return
+            nurse = nurse_registry.lookup(emp_id)
+            nurse_name = nurse["name"] if nurse else f"Nurse {emp_id}"
+            nfc_uid = nurse.get("nfc_uid", "") if nurse else ""
+            dest_name = hospital_map.nodes.get(str(dest_tag), {}).get("name", f"Room {dest_tag}")
+            delivery_abort.clear()
+            stop_all_motion()
+            created = order_mgr.create(emp_id, nurse_name, nfc_uid, dest_tag, dest_name, items)
+            with state_lock:
+                state["docked_tag0"] = False
+                state["active_target_tag_id"] = 0
+                state["delivery_status"] = "ORDER_DOCK_BASE"
+                state["delivery_step"] = f"{created['order_id']}: Moving to Base (Tag 0)"
+                state["mode"] = "ORDER_BASE_DOCK"
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "order_id": created["order_id"],
+                    "emp_id": created["emp_id"],
+                    "dest_tag": dest_tag,
+                    "dest_name": dest_name,
+                    "pin": created["pin"],
+                    "requires_nfc": bool(nfc_uid),
+                },
+            )
+            return
+
+        if self.path == "/api/orders/dispatch":
+            ok, msg = start_order_transit()
+            self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+            return
+
+        if self.path == "/api/orders/verify_pin":
+            ok, msg = order_mgr.verify_pin(str(data.get("pin", "")))
+            if not ok:
+                self._send_json(400, {"ok": False, "error": msg})
+                return
+            esp_ok, _ = esp32_box.unlock()
+            order_mgr.update(phase="OPEN_PICKUP", unlocked_by="PIN", note="Unlocked via Web PIN - collect items")
+            with state_lock:
+                state["lock_locked"] = False
+                state["delivery_status"] = "BAY_UNLOCKED_PIN"
+                state["delivery_step"] = "Unlocked via PIN — collect medicines"
+            self._send_json(200, {"ok": True, "message": "Bay unlocked", "esp32_ok": esp_ok})
+            return
+
+        if self.path == "/api/orders/complete_pickup":
+            ok, msg = start_order_return()
+            self._send_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+            return
+
+        if self.path == "/api/orders/cancel":
+            cancel_active_order("Cancelled from dashboard")
+            self._send_json(200, {"ok": True})
             return
 
         if self.path == "/api/record/start":
@@ -1906,7 +2172,11 @@ class StreamHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_GET(self):
-        if self.path == "/":
+        parsed = urlsplit(self.path)
+        req_path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if req_path == "/":
             body = DASHBOARD_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -1914,7 +2184,26 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/status":
+        if req_path == "/nurse":
+            body = NURSE_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if req_path == "/api/catalog":
+            q = qs.get("q", [""])[0]
+            self._send_json(200, {"ok": True, "items": med_catalog.search(q)})
+            return
+        if req_path == "/api/nurses":
+            emp = qs.get("emp_id", [""])[0]
+            if emp:
+                self._send_json(200, {"ok": True, "nurse": nurse_registry.lookup(emp)})
+            else:
+                self._send_json(200, {"ok": True, "nurses": nurse_registry.list_all()})
+            return
+        if req_path == "/status":
             try:
                 self._send_json(200, status_payload())
             except (BrokenPipeError, ConnectionResetError):
@@ -1922,7 +2211,7 @@ class StreamHandler(BaseHTTPRequestHandler):
             except Exception:
                 traceback.print_exc()
             return
-        if self.path != "/video":
+        if req_path != "/video":
             self.send_error(404)
             return
         self.send_response(200)
@@ -2464,6 +2753,9 @@ def delivery_fail(status, step):
     if delivery_abort.is_set():
         return  # user already took over
     print(f"DELIVERY FAILED: {status} - {step}", flush=True)
+    if order_mgr.get_active() is not None:
+        esp32_box.lock()
+        order_mgr.finish("FAILED", step)
     with state_lock:
         state["delivery_status"] = status
         state["delivery_step"] = step
@@ -2779,8 +3071,41 @@ def execute_delivery():
 
     # Completed all legs
     send("x")
+    cur_order = order_mgr.get_active()
+    if cur_order is not None:
+        if cur_order["phase"] == "TRANSIT" and dest_tag != 0:
+            esp32_box.arrived()
+            order_mgr.update(
+                phase="AWAITING_PICKUP",
+                note=f"Arrived at {dest_name} — tap NFC badge or enter PIN",
+            )
+            with state_lock:
+                state["lock_locked"] = True
+                state["delivery_status"] = f"ARRIVED: {dest_name}"
+                state["delivery_step"] = f"{cur_order['order_id']}: Tap NFC or enter PIN on /nurse"
+                state["delivery_arrived_seq"] = int(state["delivery_arrived_seq"]) + 1
+                state["delivery_arrived_msg"] = f"Reached {dest_name} for {cur_order['emp_id']}. Tap NFC or enter PIN on /nurse."
+                state["docked_tag0"] = False
+                state["mode"] = "MANUAL"
+                state["active_target_tag_id"] = None
+            set_nav_state("ARRIVED")
+            return
+        if cur_order["phase"] == "RETURNING":
+            esp32_box.reset()
+            order_mgr.finish("COMPLETED", f"Delivered to {cur_order['dest_name']} and returned to Base")
+            with state_lock:
+                state["lock_locked"] = True
+                state["delivery_status"] = "ORDER_COMPLETED"
+                state["delivery_step"] = "Back at Pharmacy Base (Tag 0)"
+                state["docked_tag0"] = True
+                state["mode"] = "MANUAL"
+                state["active_target_tag_id"] = None
+            set_nav_state("ARRIVED")
+            return
+
     if dest_node.get("is_room", False) and dest_tag != 0:
         send("kU")
+        esp32_box.unlock()
         with state_lock:
             state["lock_locked"] = False
     with state_lock:
@@ -2842,6 +3167,56 @@ def navigation_worker():
                 was_tracking = False
                 locked_target_yaw = None
                 locked_distance = None
+                time.sleep(0.1)
+                continue
+
+            if mode == "ORDER_BASE_DOCK":
+                docked = False
+                try:
+                    docked = dock_at_tag(0, timeout_s=35.0)
+                except Exception as exc:
+                    traceback.print_exc()
+                    print(f"ORDER_BASE_DOCK ERROR: {exc}", flush=True)
+                if aborted() or snapshot()["mode"] != "ORDER_BASE_DOCK":
+                    with state_lock:
+                        state["active_target_tag_id"] = None
+                        state["mode"] = "MANUAL"
+                    set_nav_state("MANUAL_IDLE")
+                    time.sleep(0.1)
+                    continue
+                ord_now = order_mgr.get_active()
+                if not docked or ord_now is None:
+                    send("x")
+                    if ord_now is not None:
+                        order_mgr.finish("FAILED", "Could not dock at Base (Tag 0)")
+                    esp32_box.reset()
+                    with state_lock:
+                        state["active_target_tag_id"] = None
+                        state["delivery_status"] = "ORDER_BASE_FAILED"
+                        state["delivery_step"] = "Could not dock at Tag 0; keep Tag 0 in frame"
+                        state["mode"] = "MANUAL"
+                    set_nav_state("MANUAL_IDLE")
+                    time.sleep(0.1)
+                    continue
+                ok_arm, _ = esp32_box.arm(ord_now["emp_id"], ord_now["nfc_uid"], ord_now["dest_name"])
+                order_mgr.update(
+                    phase="PHARMACY_LOAD",
+                    load_started_at=time.monotonic(),
+                    note=(
+                        f"Bay unlocked at Base — load items for {ord_now['dest_name']} & click LOCK & DISPATCH"
+                        if ok_arm
+                        else "Docked at Base (ESP32 offline — check Wi-Fi/URL, then LOCK & DISPATCH)"
+                    ),
+                )
+                with state_lock:
+                    state["docked_tag0"] = True
+                    state["last_known_tag_id"] = 0
+                    state["lock_locked"] = False
+                    state["delivery_status"] = "PHARMACY_LOAD"
+                    state["delivery_step"] = f"{ord_now['order_id']}: Load items & click LOCK & DISPATCH"
+                    state["active_target_tag_id"] = None
+                    state["mode"] = "MANUAL"
+                set_nav_state("ARRIVED")
                 time.sleep(0.1)
                 continue
 
@@ -3018,7 +3393,7 @@ def monitor_worker():
                 send("w1000")
                 watchdog_synced = True
             # Never poll encoders during docking; keep Bridge free for motion commands
-            if mode_now not in ("DOCKING_0", "RECORD_PREP", "RECORD_DOCKING"):
+            if mode_now not in ("DOCKING_0", "ORDER_BASE_DOCK", "RECORD_PREP", "RECORD_DOCKING"):
                 poll_interval = 0.25 if rec_on else (0.6 if mode_now == "DELIVERING" else 2.0)
                 if now - last_encoder_poll >= poll_interval:
                     try:
@@ -3033,6 +3408,60 @@ def monitor_worker():
         except Exception as exc:
             traceback.print_exc()
             print(f"MONITOR ERROR: {exc}", flush=True)
+            time.sleep(0.5)
+
+
+def order_worker():
+    """Poll the ESP32 smart medicine bay and advance order phases."""
+    last_poll = 0.0
+    while not camera_stop.is_set():
+        try:
+            now = time.monotonic()
+            ord_now = order_mgr.get_active()
+            active_box_phase = ord_now and ord_now["phase"] in ("PHARMACY_LOAD", "AWAITING_PICKUP", "OPEN_PICKUP")
+            interval = 0.45 if active_box_phase else 1.2
+            if now - last_poll < interval:
+                time.sleep(0.15)
+                continue
+            last_poll = now
+            ok, esp = esp32_box.fetch_status()
+            if not ok or not ord_now:
+                continue
+
+            esp_state = esp.get("state", "")
+            phase = ord_now["phase"]
+
+            if phase == "PHARMACY_LOAD":
+                # Physical push button on ESP32 puts it into EN_ROUTE
+                if esp_state == "EN_ROUTE":
+                    print(f"ORDER {ord_now['order_id']}: ESP32 button locked bay -> dispatching", flush=True)
+                    start_order_transit()
+                elif ord_now.get("load_started_at") and (now - ord_now["load_started_at"]) > 300.0:
+                    print(f"ORDER {ord_now['order_id']}: pharmacy load timed out", flush=True)
+                    cancel_active_order("Pharmacy loading timed out (5 min)")
+
+            elif phase == "AWAITING_PICKUP":
+                if esp_state == "OPEN_PICKUP":
+                    method = esp.get("unlocked_by") or "NFC"
+                    order_mgr.update(
+                        phase="OPEN_PICKUP",
+                        unlocked_by=method,
+                        note=f"Unlocked ({method}) — collect items",
+                    )
+                    with state_lock:
+                        state["lock_locked"] = False
+                        state["delivery_status"] = f"BAY_UNLOCKED_{method}"
+                        state["delivery_step"] = f"Unlocked via {method} — collect items"
+                elif esp_state == "PICKED_UP" or esp.get("pickup_done"):
+                    start_order_return()
+
+            elif phase == "OPEN_PICKUP":
+                if esp_state == "PICKED_UP" or esp.get("pickup_done"):
+                    print(f"ORDER {ord_now['order_id']}: pickup completed -> returning to Tag 0", flush=True)
+                    start_order_return()
+        except Exception as exc:
+            traceback.print_exc()
+            print(f"ORDER WORKER ERROR: {exc}", flush=True)
             time.sleep(0.5)
 
 
@@ -3053,6 +3482,7 @@ def start_app_once():
     threading.Thread(target=stream_server_worker, daemon=True, name="camera-stream").start()
     threading.Thread(target=monitor_worker, daemon=True, name="monitor").start()
     threading.Thread(target=navigation_worker, daemon=True, name="navigation").start()
+    threading.Thread(target=order_worker, daemon=True, name="order-esp32").start()
 
 
 def loop():
