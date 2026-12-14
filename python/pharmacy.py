@@ -3,9 +3,11 @@
 import json
 import os
 import secrets
+import socket
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -37,6 +39,9 @@ class ESP32BoxClient:
         self.config_path = config_path
         self._lock = threading.RLock()
         self.base_url = self._load_url(default_url)
+        self._resolved_host = None
+        self._resolved_ip = None
+        self._last_dns_try = 0.0
         self.online = False
         self.last_error = "Not checked yet"
         self.last_poll_time = 0.0
@@ -79,15 +84,51 @@ class ESP32BoxClient:
     def set_url(self, url: str) -> str:
         with self._lock:
             self.base_url = self._normalize_url(url)
+            self._resolved_host = None
+            self._resolved_ip = None
+            self._last_dns_try = 0.0
             try:
                 _atomic_write_json(self.config_path, {"base_url": self.base_url})
             except OSError:
                 pass
             return self.base_url
 
-    def _request(self, method: str, path: str, payload=None, timeout: float = 1.8):
+    def _effective_url(self, path: str):
         with self._lock:
-            url = f"{self.base_url}{path}"
+            base = self.base_url
+            r_host = self._resolved_host
+            r_ip = self._resolved_ip
+            last_try = self._last_dns_try
+        parsed = urllib.parse.urlsplit(base)
+        host = parsed.hostname or ""
+        if host.endswith(".local"):
+            if r_host == host and r_ip:
+                netloc = r_ip + (f":{parsed.port}" if parsed.port else "")
+                return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path + path, "", "")), host
+            now = time.monotonic()
+            if now - last_try < 15.0:
+                return None, host
+            try:
+                ip = socket.gethostbyname(host)
+                with self._lock:
+                    self._resolved_host = host
+                    self._resolved_ip = ip
+                    self._last_dns_try = now
+                netloc = ip + (f":{parsed.port}" if parsed.port else "")
+                return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path + path, "", "")), host
+            except OSError:
+                with self._lock:
+                    self._last_dns_try = now
+                return None, host
+        return f"{base}{path}", host
+
+    def _request(self, method: str, path: str, payload=None, timeout: float = 1.4):
+        url, host = self._effective_url(path)
+        if url is None:
+            with self._lock:
+                self.online = False
+                self.last_error = f"Cannot resolve {host} — set ESP32 IP on dashboard"
+            return False, {"ok": False, "error": f"Cannot resolve {host}"}
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -109,7 +150,7 @@ class ESP32BoxClient:
             return False, {"ok": False, "error": str(exc)}
 
     def fetch_status(self):
-        return self._request("GET", "/status")
+        return self._request("GET", "/status", timeout=0.9)
 
     def arm(self, emp_id: str, uid: str, room: str):
         return self._request("POST", "/arm", {"emp_id": emp_id, "uid": uid or "", "room": room})
@@ -776,8 +817,11 @@ NURSE_HTML = """<!DOCTYPE html>
     }
 
     async function poll() {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1800);
       try {
-        const d = await api("/status");
+        const r = await fetch("/status", { cache: "no-store", signal: ctrl.signal });
+        const d = await r.json();
         const pRover = document.getElementById("p-rover");
         pRover.textContent = `ROVER: ${d.mode}`;
         pRover.className = "pill " + (d.mode === "MANUAL" ? "ok" : "warn");
@@ -841,14 +885,17 @@ NURSE_HTML = """<!DOCTYPE html>
             } catch {}
           }
         }
-      } catch (e) {}
+      } catch (e) {
+      } finally {
+        clearTimeout(timer);
+        setTimeout(poll, 800);
+      }
     }
 
     loadCatalog();
     refreshNurses();
     poll();
-    setInterval(poll, 700);
-    setInterval(refreshNurses, 3000);
+    setInterval(refreshNurses, 4000);
   </script>
 </body>
 </html>

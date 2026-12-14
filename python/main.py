@@ -10,6 +10,7 @@ import json
 import math
 import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -163,8 +164,11 @@ manual_ctrl = {
 }
 
 frame_lock = threading.Lock()
+frame_cond = threading.Condition(frame_lock)
+frame_seq = 0
 latest_jpeg = None
 latest_frame = None
+last_nurse_ping = 0.0
 camera_stop = threading.Event()
 app_start_lock = threading.Lock()
 app_started = False
@@ -356,6 +360,10 @@ def print_diagnostics():
 FX = (FRAME_W / 2.0) / math.tan(math.radians(CAMERA_HFOV_DEG / 2.0))
 dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_APRILTAG_36h11)
 params = cv2.aruco.DetectorParameters()
+params.adaptiveThreshWinSizeMin = 7
+params.adaptiveThreshWinSizeMax = 21
+params.adaptiveThreshWinSizeStep = 14
+params.minMarkerPerimeterRate = 0.04
 detector = cv2.aruco.ArucoDetector(dictionary, params)
 
 
@@ -387,9 +395,12 @@ def _try_open_camera():
 
 
 def camera_worker():
-    global latest_jpeg, latest_frame
+    global latest_jpeg, latest_frame, frame_seq
     cap = None
     fail_reads = 0
+    frame_idx = 0
+    last_chosen = None
+    last_other = None
     while not camera_stop.is_set():
         if cap is None or not cap.isOpened():
             if cap is not None:
@@ -421,68 +432,83 @@ def camera_worker():
             time.sleep(0.1)
             continue
         fail_reads = 0
-
-        try:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            corners, ids, _ = detector.detectMarkers(gray)
-        except cv2.error:
-            time.sleep(0.05)
-            continue
+        frame_idx += 1
         now = time.monotonic()
 
         with state_lock:
             mode_now = state["mode"]
+            rec_phase_now = state["record_phase"]
             desired_id = state["active_target_tag_id"]
             if mode_now == "TAG_FOLLOW":
                 desired_id = TARGET_TAG_ID
             yaw_now = state["yaw_deg"]
 
+        run_detect = (mode_now != "MANUAL") or (rec_phase_now == "RECORDING") or (frame_idx % 2 == 0)
         detections = {}
-        if ids is not None:
-            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
-            for c, marker_id in zip(corners, ids.flatten()):
-                tid = int(marker_id)
-                pts = c.reshape(4, 2)
-                cx = float(pts[:, 0].mean())
-                side = sum(math.dist(pts[i], pts[(i + 1) % 4]) for i in range(4)) / 4.0
-                if side < 5:
-                    continue
-                bearing = math.degrees(math.atan((cx - FRAME_W / 2.0) / FX))
-                distance = TAG_SIZE_CM * FX / side
-                target_yaw = wrap_angle_180(yaw_now - bearing) if yaw_now is not None else None
-                detections[tid] = {
-                    "id": tid,
-                    "bearing": bearing,
-                    "distance": distance,
-                    "side_px": side,
-                    "target_yaw": target_yaw,
-                    "time": now,
-                }
-
         chosen = None
-        if detections:
-            if desired_id is not None and desired_id in detections:
-                chosen = detections[desired_id]
-            elif mode_now == "MANUAL":
-                chosen = min(detections.values(), key=lambda d: d["distance"])
+        other = None
+        if run_detect:
+            try:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                corners, ids, _ = detector.detectMarkers(gray)
+            except cv2.error:
+                time.sleep(0.05)
+                continue
+            now = time.monotonic()
 
-        with state_lock:
-            for tid, det in detections.items():
-                state["visible_tags"][tid] = det
-                state["tag_streaks"][tid] = state["tag_streaks"].get(tid, 0) + 1
-            for old_tid in list(state["tag_streaks"].keys()):
-                if old_tid not in detections:
-                    prev_vis = state["visible_tags"].get(old_tid)
-                    if not prev_vis or (now - prev_vis["time"]) > 0.8:
-                        state["tag_streaks"][old_tid] = 0
-            if chosen is not None:
-                state["tag_id"] = chosen["id"]
-                state["tag_bearing"] = chosen["bearing"]
-                state["tag_distance"] = chosen["distance"]
-                state["tag_target_yaw"] = chosen["target_yaw"]
-                state["tag_time"] = chosen["time"]
-                if mode_now == "MANUAL" and state["record_phase"] == "IDLE":
-                    state["last_known_tag_id"] = chosen["id"]
+            if ids is not None:
+                cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+                for c, marker_id in zip(corners, ids.flatten()):
+                    tid = int(marker_id)
+                    pts = c.reshape(4, 2)
+                    cx = float(pts[:, 0].mean())
+                    side = sum(math.dist(pts[i], pts[(i + 1) % 4]) for i in range(4)) / 4.0
+                    if side < 5:
+                        continue
+                    bearing = math.degrees(math.atan((cx - FRAME_W / 2.0) / FX))
+                    distance = TAG_SIZE_CM * FX / side
+                    target_yaw = wrap_angle_180(yaw_now - bearing) if yaw_now is not None else None
+                    detections[tid] = {
+                        "id": tid,
+                        "bearing": bearing,
+                        "distance": distance,
+                        "side_px": side,
+                        "target_yaw": target_yaw,
+                        "time": now,
+                    }
+
+            if detections:
+                if desired_id is not None and desired_id in detections:
+                    chosen = detections[desired_id]
+                elif mode_now == "MANUAL":
+                    chosen = min(detections.values(), key=lambda d: d["distance"])
+                else:
+                    other = min(detections.values(), key=lambda d: d["distance"])
+
+            with state_lock:
+                for tid, det in detections.items():
+                    state["visible_tags"][tid] = det
+                    state["tag_streaks"][tid] = state["tag_streaks"].get(tid, 0) + 1
+                for old_tid in list(state["tag_streaks"].keys()):
+                    if old_tid not in detections:
+                        prev_vis = state["visible_tags"].get(old_tid)
+                        if not prev_vis or (now - prev_vis["time"]) > 0.8:
+                            state["tag_streaks"][old_tid] = 0
+                if chosen is not None:
+                    state["tag_id"] = chosen["id"]
+                    state["tag_bearing"] = chosen["bearing"]
+                    state["tag_distance"] = chosen["distance"]
+                    state["tag_target_yaw"] = chosen["target_yaw"]
+                    state["tag_time"] = chosen["time"]
+                    if mode_now == "MANUAL" and state["record_phase"] == "IDLE":
+                        state["last_known_tag_id"] = chosen["id"]
+            last_chosen = chosen
+            last_other = other
+        else:
+            if last_chosen is not None and (now - last_chosen["time"]) < 0.35:
+                chosen = last_chosen
+            elif last_other is not None and (now - last_other["time"]) < 0.35:
+                other = last_other
 
         if chosen is not None:
             cv2.putText(
@@ -494,8 +520,7 @@ def camera_worker():
                 (0, 255, 0),
                 2,
             )
-        elif detections:
-            other = min(detections.values(), key=lambda d: d["distance"])
+        elif other is not None:
             cv2.putText(
                 frame,
                 f"SEEN ID {other['id']} (WANT {desired_id}) {other['distance']:.0f} cm",
@@ -525,11 +550,13 @@ def camera_worker():
             (255, 255, 255),
             1,
         )
-        ok_jpg, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+        ok_jpg, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
         if ok_jpg:
-            with frame_lock:
+            with frame_cond:
                 latest_jpeg = encoded.tobytes()
                 latest_frame = frame
+                frame_seq += 1
+                frame_cond.notify_all()
         with state_lock:
             state["camera_ok"] = True
             state["camera_time"] = now
@@ -1713,7 +1740,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         setPill("pill-cam", "DISCONNECTED", "bad");
       } finally {
         clearTimeout(timer);
-        setTimeout(poll, 350);
+        setTimeout(poll, 450);
       }
     }
     poll();
@@ -1797,6 +1824,13 @@ def cancel_active_order(reason: str = "Cancelled by operator"):
 
 
 class StreamHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.settimeout(10.0)
+        except OSError:
+            pass
     def _send_json(self, code: int, obj: dict):
         body = json.dumps(obj, default=str).encode("utf-8")
         self.send_response(code)
@@ -2172,6 +2206,7 @@ class StreamHandler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_GET(self):
+        global last_nurse_ping
         parsed = urlsplit(self.path)
         req_path = parsed.path
         qs = parse_qs(parsed.query)
@@ -2185,6 +2220,7 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if req_path == "/nurse":
+            last_nurse_ping = time.monotonic()
             body = NURSE_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2197,6 +2233,7 @@ class StreamHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "items": med_catalog.search(q)})
             return
         if req_path == "/api/nurses":
+            last_nurse_ping = time.monotonic()
             emp = qs.get("emp_id", [""])[0]
             if emp:
                 self._send_json(200, {"ok": True, "nurse": nurse_registry.lookup(emp)})
@@ -2221,10 +2258,15 @@ class StreamHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.end_headers()
         try:
+            last_sent_seq = -1
             while not camera_stop.is_set():
-                with frame_lock:
+                with frame_cond:
+                    if frame_seq == last_sent_seq:
+                        frame_cond.wait(timeout=0.4)
                     data = latest_jpeg
-                if data:
+                    cur_seq = frame_seq
+                if data and cur_seq != last_sent_seq:
+                    last_sent_seq = cur_seq
                     self.wfile.write(
                         b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                         + str(len(data)).encode()
@@ -2232,7 +2274,6 @@ class StreamHandler(BaseHTTPRequestHandler):
                         + data
                         + b"\r\n"
                     )
-                time.sleep(0.04)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -3412,16 +3453,27 @@ def monitor_worker():
 
 
 def order_worker():
-    """Poll the ESP32 smart medicine bay and advance order phases."""
+    """Poll the ESP32 smart medicine bay only during active orders, nurse portal use, or initial boot."""
     last_poll = 0.0
+    boot_probed = False
     while not camera_stop.is_set():
         try:
             now = time.monotonic()
             ord_now = order_mgr.get_active()
             active_box_phase = ord_now and ord_now["phase"] in ("PHARMACY_LOAD", "AWAITING_PICKUP", "OPEN_PICKUP")
-            interval = 0.45 if active_box_phase else 1.2
+            nurse_recent = (now - last_nurse_ping) < 20.0
+            if not boot_probed:
+                boot_probed = True
+                esp32_box.fetch_status()
+                last_poll = now
+                time.sleep(0.25)
+                continue
+            if not active_box_phase and not nurse_recent:
+                time.sleep(0.4)
+                continue
+            interval = 0.6 if active_box_phase else 1.5
             if now - last_poll < interval:
-                time.sleep(0.15)
+                time.sleep(0.2)
                 continue
             last_poll = now
             ok, esp = esp32_box.fetch_status()
